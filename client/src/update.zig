@@ -278,7 +278,138 @@ fn extractArchive(
     }
 }
 
-/// Download, extract, and replace the running executable. On POSIX the running
+const fs_retry_timeout_seconds = 30;
+const fs_retry_interval_ms = 100;
+
+fn retryDeadline(io: Io) Io.Timestamp {
+    return Io.Timestamp.now(io, .awake).addDuration(Io.Duration.fromSeconds(fs_retry_timeout_seconds));
+}
+
+fn isRetryableFsError(err: anyerror) bool {
+    return switch (err) {
+        error.FileNotFound, error.FileBusy, error.AntivirusInterference => true,
+        else => false,
+    };
+}
+
+fn retryFsAfterError(io: Io, deadline: Io.Timestamp, err: anyerror) bool {
+    if (!isRetryableFsError(err)) return false;
+    if (Io.Timestamp.now(io, .awake).compare(.gte, deadline)) return false;
+    io.sleep(Io.Duration.fromMilliseconds(fs_retry_interval_ms), .awake) catch {};
+    return true;
+}
+
+fn envTempDir(name: [*:0]const u8) ?[]const u8 {
+    const raw = std.c.getenv(name) orelse return null;
+    const value = std.mem.span(raw);
+    if (value.len == 0 or !std.fs.path.isAbsolute(value)) return null;
+    return value;
+}
+
+fn tempBaseDir(io: Io, allocator: std.mem.Allocator) ![]u8 {
+    const candidates: []const [*:0]const u8 = if (builtin.os.tag == .windows)
+        &.{ "TEMP", "TMP" }
+    else
+        &.{ "TMPDIR", "TMP", "TEMP" };
+    for (candidates) |name| {
+        if (envTempDir(name)) |base| return allocator.dupe(u8, base);
+    }
+    if (builtin.os.tag == .windows) {
+        const cwd = try std.process.currentPathAlloc(io, allocator);
+        defer allocator.free(cwd);
+        return allocator.dupe(u8, cwd);
+    }
+    return allocator.dupe(u8, "/tmp");
+}
+
+fn openExtractedExecutable(io: Io, path: []const u8) !std.Io.File {
+    const deadline = retryDeadline(io);
+    while (true) {
+        const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| {
+            if (retryFsAfterError(io, deadline, err)) continue;
+            return error.InvalidArchive;
+        };
+        const st = file.stat(io) catch |err| {
+            file.close(io);
+            if (retryFsAfterError(io, deadline, err)) continue;
+            return error.InvalidArchive;
+        };
+        if (st.kind != .file) {
+            file.close(io);
+            return error.InvalidArchive;
+        }
+        return file;
+    }
+}
+
+fn waitForExecutable(io: Io, path: []const u8) !void {
+    const deadline = retryDeadline(io);
+    while (true) {
+        const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| {
+            if (retryFsAfterError(io, deadline, err)) continue;
+            return err;
+        };
+        const st = file.stat(io) catch |err| {
+            file.close(io);
+            if (retryFsAfterError(io, deadline, err)) continue;
+            return err;
+        };
+        file.close(io);
+        if (st.kind != .file) return error.InvalidArchive;
+        return;
+    }
+}
+
+fn setPermissionsWithRetry(io: Io, file: std.Io.File, permissions: std.Io.File.Permissions) !void {
+    const deadline = retryDeadline(io);
+    while (true) {
+        file.setPermissions(io, permissions) catch |err| {
+            if (retryFsAfterError(io, deadline, err)) continue;
+            return err;
+        };
+        return;
+    }
+}
+
+fn renameWithRetry(io: Io, old_path: []const u8, new_path: []const u8) !void {
+    const deadline = retryDeadline(io);
+    while (true) {
+        std.Io.Dir.renameAbsolute(old_path, new_path, io) catch |err| {
+            if (retryFsAfterError(io, deadline, err)) continue;
+            return err;
+        };
+        return;
+    }
+}
+
+fn copyFileWithRetry(io: Io, src_path: []const u8, dest_path: []const u8) !void {
+    const deadline = retryDeadline(io);
+    while (true) {
+        std.Io.Dir.copyFileAbsolute(src_path, dest_path, io, .{ .replace = true }) catch |err| {
+            if (retryFsAfterError(io, deadline, err)) continue;
+            return err;
+        };
+        return;
+    }
+}
+
+/// Move `src_path` to `dest_path`, falling back to an atomic copy when the
+/// temp directory and the executable live on different filesystems.
+fn moveFileWithRetry(io: Io, src_path: []const u8, dest_path: []const u8) !void {
+    const deadline = retryDeadline(io);
+    while (true) {
+        std.Io.Dir.renameAbsolute(src_path, dest_path, io) catch |err| {
+            if (err == error.CrossDevice) return copyFileWithRetry(io, src_path, dest_path);
+            if (retryFsAfterError(io, deadline, err)) continue;
+            return err;
+        };
+        return;
+    }
+}
+
+/// Download, extract, and replace the running executable. The archive lives in
+/// a temporary directory, and the extracted binary is renamed to match the
+/// currently running executable before installation. On POSIX the running
 /// executable is replaced atomically (the running process keeps its old inode
 /// until it restarts). On Windows the old executable is renamed aside first.
 pub fn installUpdate(
@@ -293,18 +424,26 @@ pub fn installUpdate(
     const exe_path_owned = try std.process.executablePathAlloc(io, allocator);
     defer allocator.free(exe_path_owned);
     const exe_path: []const u8 = exe_path_owned;
-    const exe_dir = std.fs.path.dirname(exe_path) orelse return error.InvalidExePath;
+    if (std.fs.path.dirname(exe_path) == null) return error.InvalidExePath;
+    const exe_name = std.fs.path.basename(exe_path);
 
-    var parent = try std.Io.Dir.openDirAbsolute(io, exe_dir, .{ .iterate = true });
-    defer parent.close(io);
+    const temp_base = try tempBaseDir(io, allocator);
+    defer allocator.free(temp_base);
+    var temp_parent = try std.Io.Dir.openDirAbsolute(io, temp_base, .{ .iterate = true });
+    defer temp_parent.close(io);
 
     const stamp = std.Io.Timestamp.now(io, .real).toNanoseconds();
-    const tmp_name = try std.fmt.allocPrint(allocator, ".jcloud-update-{d}", .{stamp});
+    var nonce: u32 = undefined;
+    io.random(std.mem.asBytes(&nonce));
+    const tmp_name = try std.fmt.allocPrint(allocator, ".jcloud-update-{d}-{x}", .{ stamp, nonce });
     defer allocator.free(tmp_name);
-    try parent.createDir(io, tmp_name, .default_dir);
-    defer parent.deleteTree(io, tmp_name) catch {};
+    temp_parent.createDir(io, tmp_name, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    defer temp_parent.deleteTree(io, tmp_name) catch {};
 
-    const tmp_dir = try std.fs.path.join(allocator, &.{ exe_dir, tmp_name });
+    const tmp_dir = try std.fs.path.join(allocator, &.{ temp_base, tmp_name });
     defer allocator.free(tmp_dir);
 
     const archive_path = try std.fs.path.join(allocator, &.{ tmp_dir, platform.asset_name });
@@ -318,52 +457,82 @@ pub fn installUpdate(
 
     const extracted_path = try std.fs.path.join(allocator, &.{ extract_dir, platform.binary_name });
     defer allocator.free(extracted_path);
+    const named_path = try std.fs.path.join(allocator, &.{ extract_dir, exe_name });
+    defer allocator.free(named_path);
 
     {
-        const extracted = std.Io.Dir.openFileAbsolute(io, extracted_path, .{}) catch return error.InvalidArchive;
+        const extracted = try openExtractedExecutable(io, extracted_path);
         defer extracted.close(io);
-        const st = extracted.stat(io) catch return error.InvalidArchive;
-        if (st.kind != .file) return error.InvalidArchive;
         if (comptime builtin.os.tag != .windows) {
-            try extracted.setPermissions(io, @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o755))));
+            try setPermissionsWithRetry(io, extracted, @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o755))));
         }
     }
 
+    // Keep the running executable's file name, even if the user renamed it.
+    if (!std.mem.eql(u8, platform.binary_name, exe_name)) {
+        try renameWithRetry(io, extracted_path, named_path);
+    }
+    try waitForExecutable(io, named_path);
+
     if (comptime builtin.os.tag == .windows) {
+        const staging_path = try std.fmt.allocPrint(allocator, "{s}.new", .{exe_path});
+        defer allocator.free(staging_path);
+        defer std.Io.Dir.deleteFileAbsolute(io, staging_path) catch {};
+        std.Io.Dir.deleteFileAbsolute(io, staging_path) catch {};
+        try moveFileWithRetry(io, named_path, staging_path);
+
         const old_path = try std.fmt.allocPrint(allocator, "{s}.old", .{exe_path});
         defer allocator.free(old_path);
         std.Io.Dir.deleteFileAbsolute(io, old_path) catch {};
-        try std.Io.Dir.renameAbsolute(exe_path, old_path, io);
-        std.Io.Dir.renameAbsolute(extracted_path, exe_path, io) catch |err| {
+        try renameWithRetry(io, exe_path, old_path);
+        renameWithRetry(io, staging_path, exe_path) catch |err| {
             std.Io.Dir.renameAbsolute(old_path, exe_path, io) catch {};
             return err;
         };
     } else {
-        try std.Io.Dir.renameAbsolute(extracted_path, exe_path, io);
+        try moveFileWithRetry(io, named_path, exe_path);
     }
+    try waitForExecutable(io, exe_path);
     reportProgress(progress, 0, 0);
 }
 
 /// Replace the current process with the executable at `exe_path` (POSIX), or
 /// spawn it and exit the current process (Windows). Must be called after the
-/// terminal has been restored.
+/// terminal has been restored. Retries transient filesystem errors (such as
+/// the new binary not being visible yet) for up to 30 seconds.
 pub fn restart(io: Io, exe_path: []const u8, argv: []const []const u8) !void {
+    const deadline = retryDeadline(io);
     if (comptime builtin.os.tag == .windows) {
-        var child = try std.process.spawn(io, .{
-            .exe = .{ .explicit = .{ .dir = .cwd(), .path = exe_path } },
-            .argv = argv,
-            .stdin = .inherit,
-            .stdout = .inherit,
-            .stderr = .inherit,
-        });
-        _ = &child;
-        std.process.exit(0);
+        while (true) {
+            var child = std.process.spawn(io, .{
+                .exe = .{ .explicit = .{ .dir = .cwd(), .path = exe_path } },
+                .argv = argv,
+                .stdin = .inherit,
+                .stdout = .inherit,
+                .stderr = .inherit,
+            }) catch |err| {
+                if (retryFsAfterError(io, deadline, err)) continue;
+                return err;
+            };
+            _ = &child;
+            std.process.exit(0);
+        }
     } else {
-        return std.process.replace(io, .{
-            .exe = .{ .explicit = .{ .dir = .cwd(), .path = exe_path } },
-            .argv = argv,
-        });
+        while (true) {
+            replaceProcess(io, .{
+                .exe = .{ .explicit = .{ .dir = .cwd(), .path = exe_path } },
+                .argv = argv,
+            }) catch |err| {
+                if (retryFsAfterError(io, deadline, err)) continue;
+                return err;
+            };
+            return;
+        }
     }
+}
+
+fn replaceProcess(io: Io, options: std.process.ReplaceOptions) !void {
+    return std.process.replace(io, options);
 }
 
 test "version comparison" {
