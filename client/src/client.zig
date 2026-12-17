@@ -22,7 +22,7 @@ const jtotp = @import("jtotp");
 // Configuration
 // ============================================================
 
-pub const VERSION = "1.0.0";
+pub const VERSION = "0.0.0";
 const APP_NAME = "jcloud-client";
 
 pub const MAX_USERNAME_LEN = jvalidate.MAX_USERNAME_LEN;
