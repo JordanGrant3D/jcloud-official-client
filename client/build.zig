@@ -104,66 +104,38 @@ pub fn build(b: *std.Build) void {
         "Build all supported release binaries",
     );
 
-    // macOS Intel
-    const macos_intel_target = b.resolveTargetQuery(.{
-        .cpu_arch = .x86_64,
-        .os_tag = .macos,
-    });
+    // Every supported release target. The binaries are cross-compiled
+    // from any host with Zig 0.17.1; `.exe` is appended automatically
+    // for the Windows targets.
+    const release_targets = [_]struct {
+        name: []const u8,
+        cpu_arch: std.Target.Cpu.Arch,
+        os_tag: std.Target.Os.Tag,
+        abi: ?std.Target.Abi = null,
+    }{
+        .{ .name = "client-macos-x86_64", .cpu_arch = .x86_64, .os_tag = .macos },
+        .{ .name = "client-macos-arm64", .cpu_arch = .aarch64, .os_tag = .macos },
+        .{ .name = "client-linux-x86_64", .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl },
+        .{ .name = "client-linux-arm64", .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl },
+        .{ .name = "client-windows-x86_64", .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
+        .{ .name = "client-windows-arm64", .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu },
+    };
 
-    const macos_intel = createClient(
-        b,
-        "client-macos-intel",
-        macos_intel_target,
-        optimize,
-    );
-
-    const install_macos_intel = b.addInstallArtifact(
-        macos_intel,
-        .{},
-    );
-
-    release_step.dependOn(&install_macos_intel.step);
-
-    // macOS Apple Silicon
-    const macos_arm_target = b.resolveTargetQuery(.{
-        .cpu_arch = .aarch64,
-        .os_tag = .macos,
-    });
-
-    const macos_arm = createClient(
-        b,
-        "client-macos-arm64",
-        macos_arm_target,
-        optimize,
-    );
-
-    const install_macos_arm = b.addInstallArtifact(
-        macos_arm,
-        .{},
-    );
-
-    release_step.dependOn(&install_macos_arm.step);
-
-    // Linux Intel / AMD64
-    const linux_target = b.resolveTargetQuery(.{
-        .cpu_arch = .x86_64,
-        .os_tag = .linux,
-        .abi = .musl,
-    });
-
-    const linux = createClient(
-        b,
-        "client-linux-x86_64",
-        linux_target,
-        optimize,
-    );
-
-    const install_linux = b.addInstallArtifact(
-        linux,
-        .{},
-    );
-
-    release_step.dependOn(&install_linux.step);
+    for (release_targets) |release_target| {
+        const resolved = b.resolveTargetQuery(.{
+            .cpu_arch = release_target.cpu_arch,
+            .os_tag = release_target.os_tag,
+            .abi = release_target.abi,
+        });
+        const exe_for_target = createClient(
+            b,
+            release_target.name,
+            resolved,
+            optimize,
+        );
+        const install = b.addInstallArtifact(exe_for_target, .{});
+        release_step.dependOn(&install.step);
+    }
 
     // ---------------------------------------------------------
     // Unit tests (current host / selected target)

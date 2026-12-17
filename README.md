@@ -7,7 +7,7 @@ session keys, ChaCha20-Poly1305 records) with **OTP-only**
 authentication (no passwords). The service can't read your files, file
 names, or master key — except files you explicitly share, which are
 stored as a plaintext copy until the last share is revoked. The client
-runs on **Linux** and **macOS** and is written in **Zig**.
+runs on **Linux**, **macOS**, and **Windows** and is written in **Zig**.
 
 This repository contains only the client (`client/`) and the standalone
 Zig libraries it uses (`libs/`). The full-screen TUI is the only
@@ -23,12 +23,27 @@ libraries.
 cd client && zig build -Doptimize=ReleaseSafe     # -> client/zig-out/bin/client
 cd client && zig build                            # debug build
 cd client && zig build test                       # unit tests (core + TUI)
-cd client && zig build release                    # cross-build Linux/macOS release binaries
+cd client && zig build release                    # cross-build all release binaries
 ```
+
+`zig build release` produces six binaries in `client/zig-out/bin/`:
+macOS, Linux, and Windows, each for x86_64 and arm64
+(`client-macos-x86_64`, `client-macos-arm64`, `client-linux-x86_64`,
+`client-linux-arm64`, `client-windows-x86_64.exe`,
+`client-windows-arm64.exe`).
 
 The first build fetches the `tui` package (and its `tint`/`zigantic`
 dependencies) from GitHub via `client/build.zig.zon`. **No prebuilt
 binaries are committed; build on the target.**
+
+### GitHub Releases
+
+Pushing a version tag (for example `v1.0.0`) runs
+`.github/workflows/release.yml`: GitHub Actions cross-builds all six
+targets (macOS, Linux, and Windows on x86_64 and arm64), packages them
+(`.tar.gz` for macOS/Linux, `.zip` for Windows) with `SHA256SUMS.txt`,
+and publishes them to a GitHub Release. The workflow can also be run
+manually with **Actions → Release → Run workflow** and a tag name.
 
 ### With Nix
 
