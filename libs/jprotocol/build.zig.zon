@@ -1,0 +1,7 @@
+.{
+    .name = .jprotocol,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x82a67cb143ed0659,
+    .paths = .{ "build.zig", "build.zig.zon", "README.md", "LICENSE", "src" },
+}

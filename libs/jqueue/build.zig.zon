@@ -1,0 +1,7 @@
+.{
+    .name = .jqueue,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0xa17205e1f456b226,
+    .paths = .{ "build.zig", "build.zig.zon", "README.md", "LICENSE", "src" },
+}

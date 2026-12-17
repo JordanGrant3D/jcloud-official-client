@@ -1,0 +1,240 @@
+# jcloud client
+
+The **jcloud** client: a full-screen TUI for an end-to-end encrypted
+file service. It speaks a custom binary protocol (v2) over the
+**`jnet`** transport (Ed25519-pinned handshake, forward-secret X25519
+session keys, ChaCha20-Poly1305 records) with **OTP-only**
+authentication (no passwords). The service can't read your files, file
+names, or master key — except files you explicitly share, which are
+stored as a plaintext copy until the last share is revoked. The client
+runs on **Linux** and **macOS** and is written in **Zig**.
+
+This repository contains only the client (`client/`) and the standalone
+Zig libraries it uses (`libs/`). The full-screen TUI is the only
+interface.
+
+## Build
+
+Requires **Zig 0.17.1** (see `.zigversion`) and `libc`. The transport
+and crypto are pure Zig standard library — no OpenSSL or other system
+libraries.
+
+```
+cd client && zig build -Doptimize=ReleaseSafe     # -> client/zig-out/bin/client
+cd client && zig build                            # debug build
+cd client && zig build test                       # unit tests (core + TUI)
+cd client && zig build release                    # cross-build Linux/macOS release binaries
+```
+
+The first build fetches the `tui` package (and its `tint`/`zigantic`
+dependencies) from GitHub via `client/build.zig.zon`. **No prebuilt
+binaries are committed; build on the target.**
+
+### With Nix
+
+The flake provides Zig 0.17.1 and packages the client (no system
+packages needed):
+
+```
+nix build path:.             # -> result/bin/client
+nix run path:. -- --help     # run the client
+nix develop                  # shell with zig + git; then plain `zig build` above
+nix flake check path:.       # builds the client + runs `zig build test`
+```
+
+(`path:.` uses the checked-out `libs/` submodules; plain
+`nix build .#client` instead uses the same libraries pinned as flake
+inputs — Nix's git fetcher doesn't recurse into submodules — and needs
+read access to those repos, like cloning the submodules does. Keep the
+input revisions in `flake.nix` in sync with `git submodule status`.)
+
+## Libraries (`libs/`)
+
+Every package under `libs/` is a standalone Zig package other projects
+can depend on (each has a README with add-to-project snippets, tests
+via `zig build test`, and an MIT LICENSE). App-specific code lives in
+`client/`, not in fake libraries:
+
+- `jnetworking` (module `jnet`, submodule) — Ed25519-pinned,
+  X25519/ChaCha20-Poly1305 transport.
+- `TypeHelper` (submodule; modules `IsItA` + `DecodeType`) — string
+  format validators/decoders; the source of truth for input shapes.
+- `jprotocol` — jcloud wire format (v2 packets), base58, and
+  end-to-end file encryption.
+- `jvalidate` — jcloud's canonical input rules (username, OTP code,
+  blob name, host/port/path, hex ids) built on TypeHelper.
+- `jqueue` — generic bounded blocking queue (`Queue(T, capacity)`;
+  `PacketQueue` is the `[]u8` specialisation) fed by a reader thread
+  over the blocking `jnet` connection.
+- `jtotp` — TOTP/HOTP generation + constant-time verification and
+  `otpauth://` URIs.
+
+`client/` contains the client executable: `main.zig` is a thin entry
+point over `client.zig` (pinned connection management, local master-key
+storage, protocol helpers, sharing, CLI parsing), and `client_tui.zig`
+is the full-screen TUI over that silent core (plus the built-in QR
+encoder in `qr.zig`).
+
+## Run
+
+```
+client                                   # TUI (fetches the published server address)
+client HOST PORT                         # TUI against a specific server (positional)
+client --host HOST --port PORT           # same, named flags
+client --headless                        # render the login screen to stdout and exit (smoke test)
+client --help                            # usage
+client --version                         # version
+```
+
+At startup the client fetches the server's address from the published
+`server_ip.txt` in the `jcloud-server-data` repo
+(`https://raw.githubusercontent.com/JordanGrant3D/jcloud-server-data/refs/heads/main/server_ip.txt`).
+A host given on the command line (`client HOST`, `--host HOST`)
+overrides the fetched address. Unless `--headless` is given, the TUI
+needs an interactive terminal (stdin and stdout must both be a TTY).
+
+The TUI is the only interface; unknown arguments are rejected.
+
+### TUI
+
+The TUI is a keyboard-driven full-screen interface on the pinned,
+encrypted connection:
+
+- **Log in**: username + 6-digit OTP code. On a **new device** (no
+  master key stored here yet) a masked master-key field appears —
+  paste your 256-bit base58 master key once; it is stored encrypted on
+  this device only and never sent to the server. `F2` switches to
+  account creation: the username is checked for availability first (a
+  taken name stops signup there), then the OTP secret is shown once to
+  save in your authenticator app — as a scannable QR code rendered in
+  the terminal by the client itself (no external tool needed) — and
+  account creation is sent only once you fill in the code (the 5-second
+  completion window starts at that submit, so scanning the QR code
+  first does not count against you). The freshly generated master key
+  is then shown once to write down.
+- **Files**: decrypted names + sizes, account tier/storage pane,
+  `r` refresh. Keys: `u` upload (path field with `~` expansion, an
+  optional server-side name, and a small local file browser),
+  `d` download (defaults to `~/Downloads/<name>`), `s` share
+  (the **[Share]** button shown on each file — clickable in the
+  selected-file pane too — opens the share dialog; see
+  **Sharing files** below), `x` delete (press twice to confirm),
+  `D` delete your account (type your exact username + OTP code; the
+  OTP is verified by the server), `l` logout, `q`/Esc quit. Transfers
+  run in the background with a live progress readout.
+- `--headless` renders the screens to stdout and exits (smoke test, no
+  TTY needed).
+
+## Sharing files
+
+Sharing deliberately trades end-to-end encryption for usability: a
+shared file is stored **unencrypted on the server** so the grantee can
+read it without the owner's master key. The TUI dialog shows a
+prominent warning and requires explicit confirmation; unshared files
+stay end-to-end encrypted.
+
+Every file in the TUI files list carries a **[Share]** button (press
+`s` on the selected file, or click the button in the selected-file
+pane). The share dialog asks for:
+
+* **Account name** — only a real jcloud account can be chosen. The
+  client validates the name shape, refuses your own name, and looks the
+  account up on the server (fetching its published share key, below);
+  the server re-checks that the account exists, is confirmed, isn't
+  you, and that you own the file.
+* **Access** — **read-only**, or **read + write** (the grantee may
+  replace the file's contents; deleting stays owner-only).
+* **Expiry** — how long the share lasts (`30m`, `24h`, `7d`, `never`).
+  Expired grants stop working immediately and disappear from lists.
+
+The TUI dialog also lists who the file is currently shared with, and
+`x` there revokes the selected share.
+
+**What happens on disk.** The first share converts the owner's existing
+encrypted blob into one plaintext blob **under the same manifest entry**
+(download, decrypt locally, replace in place — no duplicate file). While
+any grant exists the file is plaintext, and the owner's upload updates
+that same plaintext entry so live grants keep working. Revoking the
+last live grant re-encrypts the file in place with a fresh file
+key/nonce, restoring end-to-end encryption. Expiry ends access by
+itself; revoke the expired grant when you want the file re-encrypted.
+
+**Share keys.** Each account derives an X25519 share key pair
+deterministically from its master key (HKDF-SHA256, domain-separated —
+the secret half never leaves the client and works from any device
+holding the master key) and publishes the public half to the server at
+login. To share, the owner seals the file's plaintext name for the
+recipient's public key (ephemeral X25519 + HKDF + ChaCha20-Poly1305);
+the server stores only that opaque blob plus grant metadata (both
+usernames, the server-side file name, write bit, expiry). The recipient
+sees the shared file under its real name, download writes the server's
+plaintext bytes as-is, and an upload to the same name replaces them
+when (and only when) the grant allows writing — under the owner's
+tier/quota.
+
+A recipient must have logged in once with an updated client so their
+share public key is published; sharing to an account that hasn't is
+refused with that explanation.
+
+The client also requires a server that supports the current sharing
+protocol. Against an older server sharing is disabled and the client
+says so, rather than sending packet kinds the old server would treat
+as a protocol violation and drop the connection over.
+
+## Tokens, daily decay, and account locks
+
+Accounts may carry a token balance that the service charges daily for
+storage. The client enforces the server's answers:
+
+* **Balance below zero** → uploading (including shared write-replaces)
+  is refused by the server; listing, downloading, and deleting keep
+  working. The server's response is shown in the TUI.
+* **Account locked by an administrator** → the account cannot log in at
+  all: the server answers `account_locked` before any OTP check, live
+  sessions are told the same and closed, and the client displays
+  "This account is locked by admin."
+
+Token balances, storage limits, and lock state are managed on the
+service side; the client surfaces the relevant errors in the TUI.
+
+## Security model (client view)
+
+- **Transport** (`jnet`): Ed25519 server-key pinning, forward-secret
+  X25519 sessions, ChaCha20-Poly1305 records with replay protection;
+  non-`jnet` traffic is rejected at the handshake. Clients pin the
+  server public key (`JCLOUD_SERVER_PUBKEY` as raw 64-hex chars or a
+  file path, cached, or fetched from the
+  `jcloud-server-data` repo); the pinned key is the identity.
+- **Authentication**: OTP-only 256-bit secrets, TOTP SHA-1 6 digits /
+  30s, **all** of the account's secrets checked, **4 steps behind
+  through 4 ahead**, constant-time match. Signup checks username
+  availability first (`username_check`), issues the OTP secret with no
+  account yet (`signup_secret`, remembered on the connection), and the
+  client sends `create_account` (`username\n<code>`) only once the
+  code is filled in — the **5-second completion window starts at that
+  submit** (`signup_confirm`), so time spent scanning the QR code does
+  not count; a wrong code creates nothing. Account deletion
+  (`delete_account`) requires login plus a correct OTP code checked
+  server-side, and the client additionally requires typing the exact
+  username. Per-IP/per-account OTP lockouts, throttling, packet caps,
+  and blob-name validation are enforced by the service.
+- **End-to-end encryption**: per-file random 256-bit key; the body is
+  **AEGIS-256** under a per-revision content key (HKDF-SHA256 of the
+  file key and the versioned header); the file key is **wrapped with a
+  key derived from the user master key** (HKDF-SHA256 — the master key
+  never encrypts data or the file key directly). The **master key is
+  never sent**: the client hard-blocks any request containing the raw
+  or base58 master key. Blob names are deterministically encrypted
+  (`name_nonce=SHA256(name)` + ChaCha20-Poly1305 under the master key)
+  so the service can't read file names; the service is not involved in
+  the key derivation.
+- **Sharing** is the deliberate exception: a shared file is converted to
+  one plaintext server-side blob (same manifest entry) so the service
+  can serve it to the grantee; unshared files stay encrypted. Each
+  account's X25519 share key pair is derived from its master key
+  on-device (only the public key is published, at login); a share grant
+  stores only the plaintext name sealed to the recipient (ephemeral
+  X25519 + HKDF + ChaCha20-Poly1305), a write-access bit, and expiry.
+  Grants expire, are revocable, and are checked server-side on every
+  list/download/upload; revoking the last live grant re-encrypts the
+  file.

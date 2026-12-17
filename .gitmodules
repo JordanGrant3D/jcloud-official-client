@@ -1,0 +1,18 @@
+[submodule "libs/jnetworking"]
+	path = libs/jnetworking
+	url = https://github.com/JordanGrant3D/jnetworking
+[submodule "libs/TypeHelper"]
+	path = libs/TypeHelper
+	url = https://github.com/JordanGrant3D/TypeHelper
+[submodule "libs/jtotp"]
+	path = libs/jtotp
+	url = https://github.com/JordanGrant3D/jtotp
+[submodule "libs/jqueue"]
+	path = libs/jqueue
+	url = https://github.com/JordanGrant3D/jqueue
+[submodule "libs/jvalidate"]
+	path = libs/jvalidate
+	url = https://github.com/JordanGrant3D/jvalidate
+[submodule "libs/jprotocol"]
+	path = libs/jprotocol
+	url = https://github.com/JordanGrant3D/jprotocol

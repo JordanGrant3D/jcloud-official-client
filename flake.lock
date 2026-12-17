@@ -1,0 +1,189 @@
+{
+  "nodes": {
+    "TypeHelper": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796653278,
+        "narHash": "sha256-rfIv2bw+2vCmTHC+r3NEaln/v2BTYK+5OTLW3YiTq4M=",
+        "ref": "HEAD",
+        "rev": "233c004d4f4e61574a6bc3593f87cc2f1dbc7600",
+        "revCount": 1,
+        "type": "git",
+        "url": "https://github.com/JordanGrant3D/TypeHelper"
+      },
+      "original": {
+        "rev": "233c004d4f4e61574a6bc3593f87cc2f1dbc7600",
+        "type": "git",
+        "url": "https://github.com/JordanGrant3D/TypeHelper"
+      }
+    },
+    "jnetworking": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796653369,
+        "narHash": "sha256-sjrJyQB1u8KimO9+t4dd4CY44ThBUtZLVWyKLMbg1d8=",
+        "ref": "HEAD",
+        "rev": "dc3a4f8143edf5c3fe45f388505634e41befda37",
+        "revCount": 1,
+        "type": "git",
+        "url": "https://github.com/JordanGrant3D/jnetworking"
+      },
+      "original": {
+        "rev": "dc3a4f8143edf5c3fe45f388505634e41befda37",
+        "type": "git",
+        "url": "https://github.com/JordanGrant3D/jnetworking"
+      }
+    },
+    "jprotocol": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797412246,
+        "narHash": "sha256-gmLzZYwLSdlauOfiqQsX3WJ+zORDzvrzuLtK1mfG8BE=",
+        "ref": "refs/heads/main",
+        "rev": "7f0f88295aa7495c3dceed44f7290ab396e95525",
+        "revCount": 11,
+        "type": "git",
+        "url": "https://github.com/JordanGrant3D/jprotocol"
+      },
+      "original": {
+        "rev": "7f0f88295aa7495c3dceed44f7290ab396e95525",
+        "type": "git",
+        "url": "https://github.com/JordanGrant3D/jprotocol"
+      }
+    },
+    "jqueue": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796798567,
+        "narHash": "sha256-/swogsaG/75vFhfn17KyDH1UgeFvPEfzALk5XSaqIqE=",
+        "ref": "HEAD",
+        "rev": "84608e3b8fe5aba586bb66e375c998e20dc4bc1b",
+        "revCount": 1,
+        "type": "git",
+        "url": "https://github.com/JordanGrant3D/jqueue"
+      },
+      "original": {
+        "rev": "84608e3b8fe5aba586bb66e375c998e20dc4bc1b",
+        "type": "git",
+        "url": "https://github.com/JordanGrant3D/jqueue"
+      }
+    },
+    "jtotp": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796798567,
+        "narHash": "sha256-+LyQSpPVJfyB99KPkB8PYdvdx3kgtUF++lVfc8jYOpc=",
+        "ref": "HEAD",
+        "rev": "eb92a9026dbfe7cf2786eca9abb9f0c738ab9d2d",
+        "revCount": 1,
+        "type": "git",
+        "url": "https://github.com/JordanGrant3D/jtotp"
+      },
+      "original": {
+        "rev": "eb92a9026dbfe7cf2786eca9abb9f0c738ab9d2d",
+        "type": "git",
+        "url": "https://github.com/JordanGrant3D/jtotp"
+      }
+    },
+    "jvalidate": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796798567,
+        "narHash": "sha256-euQ0L6sa1y9s5pXSgALe8BKF2Lp+Yy/aTuiru7wEusY=",
+        "ref": "HEAD",
+        "rev": "ad98a05bc423e131e1a1805ab0b3bfd36d50eb02",
+        "revCount": 1,
+        "type": "git",
+        "url": "https://github.com/JordanGrant3D/jvalidate"
+      },
+      "original": {
+        "rev": "ad98a05bc423e131e1a1805ab0b3bfd36d50eb02",
+        "type": "git",
+        "url": "https://github.com/JordanGrant3D/jvalidate"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1796541329,
+        "narHash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "f13cc2263db2091fb4650f8029eb334455cbde33",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "TypeHelper": "TypeHelper",
+        "jnetworking": "jnetworking",
+        "jprotocol": "jprotocol",
+        "jqueue": "jqueue",
+        "jtotp": "jtotp",
+        "jvalidate": "jvalidate",
+        "nixpkgs": "nixpkgs",
+        "tint": "tint",
+        "tui": "tui",
+        "zigantic": "zigantic"
+      }
+    },
+    "tint": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791079085,
+        "narHash": "sha256-j3m4ccLg+14x8t8z+6LpujsQXhtwoXuFfp3brdbRyAk=",
+        "owner": "muhammad-fiaz",
+        "repo": "tint.zig",
+        "rev": "dd66c7022adc15ec9f6618756a275469790dc00a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "muhammad-fiaz",
+        "ref": "0.0.2",
+        "repo": "tint.zig",
+        "type": "github"
+      }
+    },
+    "tui": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796901122,
+        "narHash": "sha256-aWuyJWLmuGLxRqoa5zG+Zf0efilYg4LcEtPdzxmsC+Q=",
+        "ref": "refs/heads/main",
+        "rev": "275640aeb1088aab04c62538f4961cb9ef16a6fb",
+        "revCount": 24,
+        "type": "git",
+        "url": "https://github.com/muhammad-fiaz/tui.zig"
+      },
+      "original": {
+        "rev": "275640aeb1088aab04c62538f4961cb9ef16a6fb",
+        "type": "git",
+        "url": "https://github.com/muhammad-fiaz/tui.zig"
+      }
+    },
+    "zigantic": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794221752,
+        "narHash": "sha256-YelfysgAkdlRz+GNClbomqsGt77x++FIgsQQGogWtCY=",
+        "owner": "muhammad-fiaz",
+        "repo": "zigantic",
+        "rev": "6c99580b6da572319a95beb69de58793e95f8109",
+        "type": "github"
+      },
+      "original": {
+        "owner": "muhammad-fiaz",
+        "ref": "0.0.5",
+        "repo": "zigantic",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

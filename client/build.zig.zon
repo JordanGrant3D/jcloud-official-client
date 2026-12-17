@@ -1,0 +1,16 @@
+.{
+    .name = .client,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0xc7440455db00cae1,
+    .dependencies = .{
+        .jnetworking = .{ .path = "../libs/jnetworking" },
+        .jprotocol = .{ .path = "../libs/jprotocol" },
+        .jqueue = .{ .path = "../libs/jqueue" },
+        .jvalidate = .{ .path = "../libs/jvalidate" },
+        .IsItA = .{ .path = "../libs/TypeHelper" },
+        .jtotp = .{ .path = "../libs/jtotp" },
+        .tui = .{ .url = "git+https://github.com/muhammad-fiaz/tui.zig.git#275640aeb1088aab04c62538f4961cb9ef16a6fb", .hash = "tui-0.1.0-p5zd1eW5EQB8fBf6y-0rtkx6TEMY6Wn9_WS4VTi3HyTH" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

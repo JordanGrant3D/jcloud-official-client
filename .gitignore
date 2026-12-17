@@ -1,0 +1,24 @@
+# build outputs and caches
+client/.zig-cache
+client/zig-out
+client/zig-pkg
+client/client
+libs/*/.zig-cache
+libs/*/zig-out
+
+# local/editor state
+.venv/
+venv/
+__pycache__/
+.vscode
+
+# nix build results
+/result
+/result-*
+
+# secrets / local env
+*.pem
+*.key
+*.p12
+.env
+.env.*

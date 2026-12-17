@@ -1,0 +1,10 @@
+.{
+    .name = .jvalidate,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x874f2a9525fa067,
+    .paths = .{ "build.zig", "build.zig.zon", "README.md", "LICENSE", "src" },
+    .dependencies = .{
+        .IsItA = .{ .path = "../TypeHelper" },
+    },
+}
