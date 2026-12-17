@@ -23,6 +23,7 @@ const jp = @import("jprotocol");
 const jvalidate = @import("jvalidate");
 const jtotp = @import("jtotp");
 const tui = @import("tui");
+const update_mod = @import("update.zig");
 
 // ===========================================================================
 // Small helpers
@@ -273,6 +274,13 @@ fn freeResult(alloc: std.mem.Allocator, r: *JobResult) void {
         std.crypto.secureZero(u8, @volatileCast(r.pending_master[0..]));
     }
     r.* = .{ .kind = kind };
+}
+
+fn freeUpdateOutcome(alloc: std.mem.Allocator, out: *UpdateOutcome) void {
+    if (out.release) |*r| r.deinit(alloc);
+    if (out.err_msg) |m| alloc.free(m);
+    const kind = out.kind;
+    out.* = .{ .kind = kind };
 }
 
 fn errResult(alloc: std.mem.Allocator, kind: JobKind, ctx: []const u8, e: anyerror) JobResult {
@@ -1272,7 +1280,15 @@ fn runJob(state: *State, p: JobParams) JobResult {
 // State
 // ===========================================================================
 
-const Mode = enum { login, create, files, upload, download, delete_account, share };
+const Mode = enum { update, login, create, files, upload, download, delete_account, share };
+const UpdatePhase = enum { checking, available, downloading, ready, failed };
+const UpdateFocus = enum { update, skip };
+const UpdateOutcomeKind = enum { check, install_ok, install_failed };
+const UpdateOutcome = struct {
+    kind: UpdateOutcomeKind,
+    release: ?update_mod.Release = null,
+    err_msg: ?[]u8 = null,
+};
 const LoginFocus = enum { username, otp, master };
 const DeleteFocus = enum { user, otp };
 const ShareFocus = enum { account, write_bool, expiry, confirm, shares };
@@ -1367,6 +1383,20 @@ const State = struct {
     pending_master: [client.MasterKey]u8 = undefined,
     has_pending_master: bool = false,
 
+    // Startup update flow. The worker writes `update_outcome` before the
+    // release store to `update_done`; the main thread reads it after the
+    // acquire load.
+    update_phase: UpdatePhase = .checking,
+    update_focus: UpdateFocus = .skip,
+    update_release: ?update_mod.Release = null,
+    update_error: ?[]u8 = null,
+    update_worker: ?std.Thread = null,
+    update_done: std.atomic.Value(bool) = .init(false),
+    update_outcome: ?UpdateOutcome = null,
+    update_restart: bool = false,
+    update_btn_rect: tui.Rect = tui.Rect.zero,
+    update_skip_btn_rect: tui.Rect = tui.Rect.zero,
+
     // Worker bookkeeping: `busy`/`params`/`worker` are main-thread
     // only; `result` is written by the worker before the release
     // store to `job_done` and read after the acquire load.
@@ -1402,6 +1432,9 @@ const State = struct {
         if (self.message) |m| self.alloc.free(m);
         if (self.notice) |n| self.alloc.free(n);
         if (self.qr_text) |q| self.alloc.free(q);
+        if (self.update_release) |*r| r.deinit(self.alloc);
+        if (self.update_error) |e| self.alloc.free(e);
+        if (self.update_outcome) |*out| freeUpdateOutcome(self.alloc, out);
         if (self.has_pending_master) {
             std.crypto.secureZero(u8, @volatileCast(self.pending_master[0..]));
         }
@@ -1564,6 +1597,168 @@ fn startRefresh(state: *State, manual: bool) void {
     startJob(state, .{ .kind = .refresh, .manual = manual }) catch |e| {
         state.setMessage(true, "Could not start refresh: {s}", .{@errorName(e)});
     };
+}
+
+fn joinUpdateWorker(state: *State) void {
+    if (state.update_worker) |t| {
+        t.join();
+        state.update_worker = null;
+    }
+}
+
+fn updateCheckWorker(state: *State) void {
+    var out = UpdateOutcome{ .kind = .check };
+    if (update_mod.checkLatest(state.io, state.alloc, client.VERSION)) |maybe_release| {
+        out.release = maybe_release;
+    } else |_| {}
+    state.update_outcome = out;
+    state.update_done.store(true, .release);
+}
+
+fn updateProgressCallback(ctx: ?*anyopaque, done: u64, total: u64) void {
+    const state: *State = @ptrCast(@alignCast(ctx.?));
+    state.prog_total.store(total, .release);
+    state.prog_done.store(done, .release);
+}
+
+fn updateInstallWorker(state: *State, release: update_mod.Release) void {
+    var out = UpdateOutcome{ .kind = .install_ok };
+    const progress = update_mod.Progress{
+        .ctx = state,
+        .callback = updateProgressCallback,
+    };
+    update_mod.installUpdate(state.io, state.alloc, release, progress) catch |e| {
+        const msg = std.fmt.allocPrint(state.alloc, "{s}", .{updateErrorText(e)}) catch null;
+        out = .{ .kind = .install_failed, .err_msg = msg };
+    };
+    state.update_outcome = out;
+    state.update_done.store(true, .release);
+}
+
+fn updateErrorText(e: anyerror) []const u8 {
+    return switch (e) {
+        error.BadResponse, error.DownloadFailed, error.ReadFailed => "Could not download the update. Check your internet connection and try again.",
+        error.NoMatchingAsset => "The latest release does not have a build for this computer.",
+        error.UnsupportedPlatform, error.InvalidExePath => "Automatic updates are not supported on this platform.",
+        error.InvalidArchive, error.TarComponentsOutsideStrippedPrefix => "The downloaded update archive could not be extracted.",
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem, error.FileNotFound => "Could not replace the running client binary (permission denied). Move it to a writable folder or reinstall manually.",
+        else => @errorName(e),
+    };
+}
+
+fn clearUpdateError(state: *State) void {
+    if (state.update_error) |e| state.alloc.free(e);
+    state.update_error = null;
+}
+
+fn setUpdateError(state: *State, text: []const u8) void {
+    clearUpdateError(state);
+    state.update_error = state.alloc.dupe(u8, text) catch null;
+}
+
+fn setUpdateErrorFmt(state: *State, comptime fmt: []const u8, args: anytype) void {
+    clearUpdateError(state);
+    state.update_error = std.fmt.allocPrint(state.alloc, fmt, args) catch null;
+}
+
+fn clearUpdateRelease(state: *State) void {
+    if (state.update_release) |*r| {
+        r.deinit(state.alloc);
+        state.update_release = null;
+    }
+}
+
+fn startUpdateCheck(state: *State) void {
+    state.mode = .update;
+    state.update_phase = .checking;
+    state.update_focus = .skip;
+    state.update_restart = false;
+    clearUpdateError(state);
+    clearUpdateRelease(state);
+    state.update_done.store(false, .release);
+    state.update_outcome = null;
+    state.prog_done.store(0, .release);
+    state.prog_total.store(0, .release);
+    state.update_worker = std.Thread.spawn(.{}, updateCheckWorker, .{state}) catch {
+        state.mode = .login;
+        return;
+    };
+}
+
+fn skipUpdate(state: *State) void {
+    if (state.update_phase == .downloading or state.update_phase == .ready) return;
+    state.mode = .login;
+    clearUpdateError(state);
+    clearUpdateRelease(state);
+    state.update_phase = .checking;
+    state.update_focus = .skip;
+}
+
+fn startUpdateInstall(state: *State) void {
+    if (state.update_phase == .checking or state.update_phase == .downloading or state.update_phase == .ready) return;
+    if (state.update_worker != null) return;
+    const release = state.update_release orelse return;
+    if (update_mod.currentPlatform() == null) {
+        state.update_phase = .failed;
+        setUpdateError(state, "Automatic updates are not supported on this platform.");
+        return;
+    }
+    clearUpdateError(state);
+    state.update_phase = .downloading;
+    state.update_focus = .update;
+    state.update_done.store(false, .release);
+    state.update_outcome = null;
+    state.prog_done.store(0, .release);
+    state.prog_total.store(0, .release);
+    state.update_worker = std.Thread.spawn(.{}, updateInstallWorker, .{ state, release }) catch |e| {
+        state.update_phase = .failed;
+        setUpdateErrorFmt(state, "Could not start the update: {s}", .{@errorName(e)});
+        return;
+    };
+}
+
+fn pollUpdate(state: *State, app: *tui.App) void {
+    if (!state.update_done.load(.acquire)) return;
+    joinUpdateWorker(state);
+    state.update_done.store(false, .release);
+    var out = state.update_outcome orelse return;
+    state.update_outcome = null;
+    defer freeUpdateOutcome(state.alloc, &out);
+
+    switch (out.kind) {
+        .check => {
+            if (state.mode != .update or state.update_phase != .checking) return;
+            if (out.release) |rel| {
+                clearUpdateRelease(state);
+                clearUpdateError(state);
+                state.update_release = rel;
+                out.release = null;
+                state.update_phase = .available;
+                state.update_focus = .update;
+            } else {
+                state.mode = .login;
+            }
+        },
+        .install_ok => {
+            state.prog_done.store(0, .release);
+            state.prog_total.store(0, .release);
+            if (state.mode == .update and state.update_phase == .downloading) {
+                state.update_phase = .ready;
+                state.update_restart = true;
+                app.quit();
+            }
+        },
+        .install_failed => {
+            state.prog_done.store(0, .release);
+            state.prog_total.store(0, .release);
+            if (state.mode == .update and state.update_phase == .downloading) {
+                state.update_phase = .failed;
+                clearUpdateError(state);
+                state.update_error = out.err_msg;
+                out.err_msg = null;
+            }
+        },
+    }
 }
 
 fn checkJobDone(state: *State) void {
@@ -2346,12 +2541,18 @@ fn doLogout(state: *State) void {
 
 fn onEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
     if (event.isCtrlC()) {
+        // Once an update download is in progress, let it finish and restart
+        // instead of exiting between replacing the binary and restarting.
+        if (state.mode == .update and (state.update_phase == .downloading or state.update_phase == .ready)) {
+            return true;
+        }
         app.quit();
         return false;
     }
 
     if (event == .tick) {
         state.tick_count += 1;
+        pollUpdate(state, app);
         checkJobDone(state);
         if (!state.busy and state.mode == .files and client.isConnected()) {
             const now_ms: i64 = @intCast(app.elapsedMs());
@@ -2389,6 +2590,7 @@ fn onEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
     if (state.busy) return true; // keys ignored while a job runs
 
     return switch (state.mode) {
+        .update => onUpdateEvent(state, event, app),
         .login => onLoginEvent(state, event, app),
         .create => onCreateEvent(state, event),
         .files => onFilesEvent(state, event, app),
@@ -2418,6 +2620,61 @@ fn cycleLoginFocus(state: *State, forward: bool) void {
     else
         fields[(idx + fields.len - 1) % fields.len];
     state.login_focus = next;
+}
+
+fn onUpdateEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
+    _ = app;
+    switch (state.update_phase) {
+        .checking => {
+            if (event.isEscape() or event.isChar('n') or event.isChar('N') or event.isChar('q')) {
+                skipUpdate(state);
+                return true;
+            }
+            const skip_btn = tui.Button{ .label = "Skip", .focused = true };
+            if (skip_btn.handleEvent(event, state.update_skip_btn_rect)) {
+                skipUpdate(state);
+            }
+            return true;
+        },
+        .downloading, .ready => return true,
+        .available, .failed => {},
+    }
+
+    if (event.isEscape() or event.isChar('n') or event.isChar('N') or event.isChar('q')) {
+        skipUpdate(state);
+        return true;
+    }
+    if (event.isChar('y') or event.isChar('Y')) {
+        startUpdateInstall(state);
+        return true;
+    }
+    if (isTabPress(event) or isBackTabPress(event)) {
+        state.update_focus = if (state.update_focus == .update) .skip else .update;
+        return true;
+    }
+    if (event == .mouse and event.mouse.kind == .down and event.mouse.button == .left) {
+        if (event.mouse.isInside(state.update_btn_rect)) {
+            state.update_focus = .update;
+            startUpdateInstall(state);
+            return true;
+        }
+        if (event.mouse.isInside(state.update_skip_btn_rect)) {
+            state.update_focus = .skip;
+            skipUpdate(state);
+            return true;
+        }
+    }
+    const update_btn = tui.Button{ .label = "Yes — Update", .focused = state.update_focus == .update };
+    if (update_btn.handleEvent(event, state.update_btn_rect)) {
+        startUpdateInstall(state);
+        return true;
+    }
+    const skip_btn = tui.Button{ .label = "Skip", .focused = state.update_focus == .skip };
+    if (skip_btn.handleEvent(event, state.update_skip_btn_rect)) {
+        skipUpdate(state);
+        return true;
+    }
+    return true;
 }
 
 fn onLoginEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
@@ -2761,6 +3018,101 @@ fn validation(state: *State) tui.ValidationStatus {
 
 fn errMessage(state: *State) ?[]const u8 {
     return if (state.message_error) state.message else null;
+}
+
+fn renderUpdate(state: *State, ui: *tui.Ui) !void {
+    ui.fillThemeSurface();
+    const scratch = ui.scratchAllocator();
+    const layout = ui.rows(3, .{ .{ .length = 1 }, .{ .fill = 1 }, .{ .length = 1 } }, .{});
+    var hdr = layout[0];
+    hdr.header(.{
+        .title = switch (state.update_phase) {
+            .checking => "Checking for updates",
+            .available, .failed => "Update available",
+            .downloading, .ready => "Updating jcloud client",
+        },
+        .right = "GitHub Releases",
+    }, hdr.area);
+
+    var body = layout[1].margin(tui.Margin.uniform(1));
+    var parts = body.rows(3, .{ .{ .fill = 1 }, .{ .length = 3 }, .{ .length = 3 } }, .{ .spacing = .{ .space = 1 } });
+
+    const info_text: []const u8 = blk: {
+        switch (state.update_phase) {
+            .checking => {
+                const dots = [_][]const u8{ "", ".", "..", "..." };
+                const d = dots[(state.tick_count / 4) % dots.len];
+                break :blk std.fmt.allocPrint(scratch, "Checking GitHub Releases for a newer version of the jcloud client{s}\n\nCurrent version: v{s}", .{ d, client.VERSION }) catch "";
+            },
+            else => {
+                if (state.update_release) |rel| {
+                    const platform_name: []const u8 = if (update_mod.currentPlatform()) |p| p.asset_name else "unknown";
+                    break :blk std.fmt.allocPrint(scratch, "A new version of the jcloud client is available!\n\n" ++
+                        "Current version: v{s}\n" ++
+                        "Latest version: {s}\n\n" ++
+                        "Click Yes to download the update for this computer ({s}), replace the running client, and restart automatically. Your files, login and master key are not affected.\n\n" ++
+                        "Click Skip to keep using version v{s}.", .{ client.VERSION, rel.tag, platform_name, client.VERSION }) catch "";
+                }
+                break :blk "A new version of the jcloud client is available.";
+            },
+        }
+    };
+    var info_ui = parts[0];
+    try info_ui.paragraph(.{
+        .raw = info_text,
+        .wrap = .word,
+        .block = .{ .title = "Update", .border_type = .rounded },
+    }, info_ui.area);
+
+    const downloading = state.update_phase == .downloading or state.update_phase == .ready;
+    const checking = state.update_phase == .checking;
+    const btn_cols = parts[1].cols(3, .{ .{ .length = 22 }, .{ .length = 14 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+    state.update_btn_rect = btn_cols[0].area;
+    state.update_skip_btn_rect = btn_cols[1].area;
+    const update_label: []const u8 = switch (state.update_phase) {
+        .failed => "Retry update",
+        else => "Yes — Update",
+    };
+    var btn_update = btn_cols[0];
+    try btn_update.button(.{
+        .label = update_label,
+        .variant = .primary,
+        .focused = state.update_focus == .update and !downloading and !checking,
+        .disabled = downloading or checking,
+    }, btn_update.area);
+    var btn_skip = btn_cols[1];
+    try btn_skip.button(.{
+        .label = "Skip",
+        .variant = .secondary,
+        .focused = state.update_focus == .skip and !downloading,
+        .disabled = downloading,
+    }, btn_skip.area);
+
+    const status_text: []const u8 = switch (state.update_phase) {
+        .checking => "You can press Skip to go straight to the login screen while the check finishes.",
+        .available => "Tab switch · Enter select · y update · n skip · Esc skip",
+        .failed => state.update_error orelse "Update failed.",
+        .downloading => blk: {
+            const done = state.prog_done.load(.monotonic);
+            const total = state.prog_total.load(.monotonic);
+            const done_s = bytesString(scratch, done) catch "?";
+            if (total > 0) {
+                const pct: u64 = @min(100, @as(u64, @intFromFloat(@as(f64, @floatFromInt(done)) * 100.0 / @as(f64, @floatFromInt(total)))));
+                const total_s = bytesString(scratch, total) catch "?";
+                break :blk std.fmt.allocPrint(scratch, "Downloading update… {d}% ({s} / {s})", .{ pct, done_s, total_s }) catch "Downloading update…";
+            }
+            break :blk std.fmt.allocPrint(scratch, "Downloading update… {s}", .{done_s}) catch "Downloading update…";
+        },
+        .ready => "Update installed — restarting…",
+    };
+    try parts[2].paragraph(.{
+        .raw = status_text,
+        .wrap = .word,
+        .style = if (state.update_phase == .failed) ui.theme.err else null,
+    }, parts[2].area);
+
+    var ft = layout[2];
+    renderFooter(state, &ft, "UPDATE", "Yes updates and restarts · Esc skip");
 }
 
 fn renderLogin(state: *State, ui: *tui.Ui) !void {
@@ -3369,6 +3721,7 @@ fn renderShare(state: *State, ui: *tui.Ui) !void {
 
 fn render(state: *State, ui: *tui.Ui) !void {
     switch (state.mode) {
+        .update => try renderUpdate(state, ui),
         .login => try renderLogin(state, ui),
         .create => try renderCreate(state, ui),
         .files => try renderFiles(state, ui),
@@ -3409,6 +3762,7 @@ pub fn run(init: std.process.Init, headless: bool) !void {
         .share_expiry_input = tui.TextInputState.init(alloc),
     };
     defer state.deinit();
+    defer joinUpdateWorker(&state);
 
     refreshMasterPresence(&state);
     if (state.needs_master) {
@@ -3490,11 +3844,17 @@ pub fn run(init: std.process.Init, headless: bool) !void {
             return;
         }
 
+        startUpdateCheck(&state);
         try app.run(&state, .{ .onEvent = onEvent, .render = render });
     }
 
     // The terminal is restored by now. If the user quit mid-job,
-    // join the worker before anything it touches is freed.
+    // join the workers before anything they touch is freed.
+    joinUpdateWorker(&state);
+    if (state.update_outcome) |*out| {
+        freeUpdateOutcome(alloc, out);
+        state.update_outcome = null;
+    }
     if (state.worker) |t| {
         t.join();
         state.worker = null;
@@ -3504,6 +3864,17 @@ pub fn run(init: std.process.Init, headless: bool) !void {
         state.result = null;
     }
     freeParams(alloc, state.params);
+
+    if (state.update_restart) {
+        const exe_path = try std.process.executablePathAlloc(io, alloc);
+        defer alloc.free(exe_path);
+        const raw_args = try init.minimal.args.toSlice(init.arena.allocator());
+        const argv = try alloc.alloc([]const u8, @max(raw_args.len, 1));
+        defer alloc.free(argv);
+        for (raw_args, 0..) |arg, i| argv[i] = arg;
+        argv[0] = exe_path;
+        try update_mod.restart(io, exe_path, argv);
+    }
 }
 
 test "expandHomeWith: ~ expansion" {
@@ -3565,4 +3936,50 @@ test "bytesString + jobLabel" {
     try std.testing.expectEqualStrings("Uploading", jobLabel(.upload));
     try std.testing.expectEqualStrings("Sharing", jobLabel(.share));
     try std.testing.expectEqualStrings("Revoking share", jobLabel(.share_revoke));
+}
+
+test "update screen offers a Yes/Update button" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var state = State{
+        .alloc = alloc,
+        .io = io,
+        .user_input = tui.TextInputState.init(alloc),
+        .otp_input = tui.TextInputState.init(alloc),
+        .master_input = tui.TextInputState.init(alloc),
+        .create_user_input = tui.TextInputState.init(alloc),
+        .create_code_input = tui.TextInputState.init(alloc),
+        .up_path_input = tui.TextInputState.init(alloc),
+        .up_name_input = tui.TextInputState.init(alloc),
+        .down_path_input = tui.TextInputState.init(alloc),
+        .del_user_input = tui.TextInputState.init(alloc),
+        .del_otp_input = tui.TextInputState.init(alloc),
+        .share_acct_input = tui.TextInputState.init(alloc),
+        .share_expiry_input = tui.TextInputState.init(alloc),
+    };
+    defer state.deinit();
+
+    state.mode = .update;
+    state.update_phase = .available;
+    state.update_focus = .update;
+    state.update_release = .{
+        .tag = try alloc.dupe(u8, "v2.0.0"),
+        .asset_name = try alloc.dupe(u8, "jcloud-client-linux-x86_64.tar.gz"),
+        .asset_url = try alloc.dupe(u8, "https://example.com/jcloud-client-linux-x86_64.tar.gz"),
+        .html_url = try alloc.dupe(u8, "https://example.com/releases/v2.0.0"),
+    };
+
+    var app = try tui.init(alloc, .{
+        .app = .{ .name = "jcloud client", .version = client.VERSION },
+        .io = io,
+        .backend = .{ .memory = .{ .width = 110, .height = 38 } },
+    });
+    defer app.deinit();
+    try app.draw(&state, render);
+    const snap = try app.snapshot();
+    try std.testing.expect(std.mem.indexOf(u8, snap, "Update available") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "Yes — Update") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "v2.0.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "jcloud-client-linux-x86_64.tar.gz") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "Skip") != null);
 }

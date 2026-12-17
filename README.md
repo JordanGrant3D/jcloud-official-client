@@ -45,6 +45,16 @@ targets (macOS, Linux, and Windows on x86_64 and arm64), packages them
 and publishes them to a GitHub Release. The workflow can also be run
 manually with **Actions → Release → Run workflow** and a tag name.
 
+### Automatic updates
+
+Every time the TUI starts (except `--headless`), the client checks GitHub
+Releases for a newer version. When one exists, an update screen offers
+**Yes — Update** and **Skip**. Updating downloads the asset for the current
+OS and architecture (`jcloud-client-{linux|macos|windows}-{x86_64|arm64}`),
+replaces the running executable, and restarts the client with the same
+arguments. If the check fails or the latest release is not newer, the
+client goes straight to the login screen.
+
 ### With Nix
 
 The flake provides Zig 0.17.1 and packages the client (no system
