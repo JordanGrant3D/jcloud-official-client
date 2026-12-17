@@ -1289,7 +1289,7 @@ const UpdateOutcome = struct {
     release: ?update_mod.Release = null,
     err_msg: ?[]u8 = null,
 };
-const LoginFocus = enum { username, otp, master };
+const LoginFocus = enum { username, otp, master, show_key, wipe_key };
 const DeleteFocus = enum { user, otp };
 const ShareFocus = enum { account, write_bool, expiry, confirm, shares };
 const UploadFocus = enum { path, remote_name, browser };
@@ -1317,6 +1317,11 @@ const State = struct {
     /// No usable master key on this device yet: show the masked
     /// master-key field on the login screen.
     needs_master: bool = false,
+    /// Base58 form of the locally stored master key while the user has
+    /// chosen to reveal it on the login screen. Owned; zeroed before freeing.
+    master_key_revealed: ?[]u8 = null,
+    login_show_key_btn_rect: tui.Rect = tui.Rect.zero,
+    login_wipe_key_btn_rect: tui.Rect = tui.Rect.zero,
 
     user_input: tui.TextInputState,
     otp_input: tui.TextInputState,
@@ -1432,6 +1437,10 @@ const State = struct {
         if (self.message) |m| self.alloc.free(m);
         if (self.notice) |n| self.alloc.free(n);
         if (self.qr_text) |q| self.alloc.free(q);
+        if (self.master_key_revealed) |text| {
+            std.crypto.secureZero(u8, @volatileCast(text));
+            self.alloc.free(text);
+        }
         if (self.update_release) |*r| r.deinit(self.alloc);
         if (self.update_error) |e| self.alloc.free(e);
         if (self.update_outcome) |*out| freeUpdateOutcome(self.alloc, out);
@@ -1809,6 +1818,7 @@ fn applyResult(state: *State, res: *JobResult) void {
                 client.rememberSessionUser(res.username);
                 state.clearFiles();
                 state.has_acct = false;
+                clearMasterKeyReveal(state);
                 secureWipeInput(&state.otp_input);
                 state.mode = .files;
                 state.setMessage(false, "Logged in as {s}.", .{res.username});
@@ -2077,8 +2087,48 @@ fn feedInput(state: *State, input: *tui.TextInputState, event: tui.Event) tui.In
 // Screen actions
 // ===========================================================================
 
+fn clearMasterKeyReveal(state: *State) void {
+    if (state.master_key_revealed) |text| {
+        std.crypto.secureZero(u8, @volatileCast(text));
+        state.alloc.free(text);
+    }
+    state.master_key_revealed = null;
+}
+
 fn refreshMasterPresence(state: *State) void {
     state.needs_master = !client.hasLocalMasterKey(state.io, state.alloc);
+    if (state.needs_master) {
+        clearMasterKeyReveal(state);
+        if (state.login_focus == .show_key or state.login_focus == .wipe_key) {
+            state.login_focus = .master;
+        }
+    } else if (state.login_focus == .master) {
+        state.login_focus = .otp;
+    }
+}
+
+fn toggleMasterKeyReveal(state: *State) void {
+    if (state.master_key_revealed != null) {
+        clearMasterKeyReveal(state);
+        state.clearMessage();
+        return;
+    }
+    if (state.needs_master) return;
+    const text = client.localMasterKeyBase58(state.io, state.alloc) catch {
+        state.setMessage(true, "Could not read the stored master key. Enter it manually or wipe it.", .{});
+        return;
+    };
+    state.master_key_revealed = text;
+    state.clearMessage();
+}
+
+fn wipeMasterKeyFromLogin(state: *State) void {
+    clearMasterKeyReveal(state);
+    client.wipeLocalMasterKey(state.io, state.alloc);
+    secureWipeInput(&state.master_input);
+    state.needs_master = true;
+    state.login_focus = .master;
+    state.setMessage(false, "Master key wiped from this device. Enter it again (base58) before logging in.", .{});
 }
 
 fn submitLogin(state: *State) void {
@@ -2111,6 +2161,7 @@ fn submitLogin(state: *State) void {
         };
         secureWipeInput(&state.master_input);
         state.needs_master = false;
+        if (state.login_focus == .master) state.login_focus = .otp;
     }
 
     const otp_buf = std.fmt.allocPrint(state.alloc, "{d:0>6}", .{otp_code}) catch {
@@ -2133,6 +2184,7 @@ fn submitLogin(state: *State) void {
 fn openCreate(state: *State) void {
     state.mode = .create;
     state.create_phase = .username;
+    clearMasterKeyReveal(state);
     state.clearNotice();
     state.clearQr();
     state.clearMessage();
@@ -2524,6 +2576,7 @@ fn doLogout(state: *State) void {
     state.clearShareContext();
     state.has_acct = false;
     state.clearDownloadContext();
+    clearMasterKeyReveal(state);
     secureWipeInput(&state.otp_input);
     secureWipeInput(&state.master_input);
     if (cur) |c| {
@@ -2601,12 +2654,13 @@ fn onEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
     };
 }
 
-const login_fields_with_master = [_]LoginFocus{ .username, .otp, .master };
-const login_fields_without_master = [_]LoginFocus{ .username, .otp };
+const login_fields_new_device = [_]LoginFocus{ .username, .otp, .master };
+const login_fields_saved_key = [_]LoginFocus{ .username, .otp, .show_key, .wipe_key };
 
 fn loginFields(state: *State) []const LoginFocus {
-    // The master field exists only on a new device.
-    return if (state.needs_master) &login_fields_with_master else &login_fields_without_master;
+    // New devices enter the master key; devices with a saved key get
+    // buttons to reveal or wipe it.
+    return if (state.needs_master) &login_fields_new_device else &login_fields_saved_key;
 }
 
 fn cycleLoginFocus(state: *State, forward: bool) void {
@@ -2694,10 +2748,33 @@ fn onLoginEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
         cycleLoginFocus(state, false);
         return true;
     }
+    if (!state.needs_master) {
+        const show_label: []const u8 = if (state.master_key_revealed != null) "Hide master key" else "Show master key";
+        const show_btn = tui.Button{
+            .label = show_label,
+            .focused = state.login_focus == .show_key,
+            .compact = true,
+        };
+        if (show_btn.handleEvent(event, state.login_show_key_btn_rect)) {
+            toggleMasterKeyReveal(state);
+            return true;
+        }
+        const wipe_btn = tui.Button{
+            .label = "Wipe master key",
+            .focused = state.login_focus == .wipe_key,
+            .compact = true,
+            .variant = .danger,
+        };
+        if (wipe_btn.handleEvent(event, state.login_wipe_key_btn_rect)) {
+            wipeMasterKeyFromLogin(state);
+            return true;
+        }
+    }
     const input = switch (state.login_focus) {
         .username => &state.user_input,
         .otp => &state.otp_input,
         .master => &state.master_input,
+        .show_key, .wipe_key => return true,
     };
     const act = feedInput(state, input, event);
     if (act == .submitted) submitLogin(state);
@@ -3129,7 +3206,41 @@ fn renderLogin(state: *State, ui: *tui.Ui) !void {
 
     const fields = struct {
         fn render(s: *State, parent: *tui.Ui) !void {
-            var parts = parent.rows(3, .{ .{ .length = 3 }, .{ .length = 3 }, .{ .length = 3 } }, .{ .spacing = .{ .space = 1 } });
+            if (s.needs_master) {
+                s.login_show_key_btn_rect = tui.Rect.zero;
+                s.login_wipe_key_btn_rect = tui.Rect.zero;
+                var parts = parent.rows(3, .{ .{ .length = 3 }, .{ .length = 3 }, .{ .length = 3 } }, .{ .spacing = .{ .space = 1 } });
+                try parts[0].textInput(.{
+                    .label = "Username",
+                    .placeholder = "your username",
+                    .focused = !s.busy and s.login_focus == .username,
+                }, &s.user_input, parts[0].area);
+                try parts[1].textInput(.{
+                    .label = "OTP code (6 digits, from your authenticator app)",
+                    .placeholder = "123456",
+                    .focused = !s.busy and s.login_focus == .otp,
+                    .validation = if (s.message_error) .invalid else .none,
+                    .error_message = if (s.login_focus == .otp) errMessage(s) else null,
+                }, &s.otp_input, parts[1].area);
+                try parts[2].textInput(.{
+                    .label = "Master key (base58) — new device",
+                    .placeholder = "paste your 256-bit master key",
+                    .password = true,
+                    .focused = !s.busy and s.login_focus == .master,
+                    .validation = if (s.message_error) .invalid else .none,
+                    .error_message = if (s.login_focus == .master) errMessage(s) else null,
+                }, &s.master_input, parts[2].area);
+                return;
+            }
+
+            const field_scratch = parent.scratchAllocator();
+            const reveal_h: u16 = if (s.master_key_revealed != null) 5 else 3;
+            var parts = parent.rows(4, .{
+                .{ .length = 3 },
+                .{ .length = 3 },
+                .{ .length = reveal_h },
+                .{ .length = 3 },
+            }, .{ .spacing = .{ .space = 1 } });
             try parts[0].textInput(.{
                 .label = "Username",
                 .placeholder = "your username",
@@ -3142,21 +3253,35 @@ fn renderLogin(state: *State, ui: *tui.Ui) !void {
                 .validation = if (s.message_error) .invalid else .none,
                 .error_message = if (s.login_focus == .otp) errMessage(s) else null,
             }, &s.otp_input, parts[1].area);
-            if (s.needs_master) {
-                try parts[2].textInput(.{
-                    .label = "Master key (base58) — new device",
-                    .placeholder = "paste your 256-bit master key",
-                    .password = true,
-                    .focused = !s.busy and s.login_focus == .master,
-                    .validation = if (s.message_error) .invalid else .none,
-                    .error_message = if (s.login_focus == .master) errMessage(s) else null,
-                }, &s.master_input, parts[2].area);
+            if (s.master_key_revealed) |key| {
+                const reveal_text = std.fmt.allocPrint(field_scratch, "{s}\n\nKeep it secret — anyone with it can decrypt your files.", .{key}) catch key;
+                try parts[2].paragraph(.{
+                    .raw = reveal_text,
+                    .wrap = .char,
+                    .block = .{ .title = "Master key (base58) — keep secret", .border_type = .rounded },
+                }, parts[2].area);
             } else {
                 try parts[2].paragraph(.{
                     .raw = "Master key: saved encrypted on this device ✓",
                     .block = .{ .title = "Master key", .border_type = .plain },
                 }, parts[2].area);
             }
+
+            const btn_cols = parts[3].cols(3, .{ .{ .length = 21 }, .{ .length = 21 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+            s.login_show_key_btn_rect = btn_cols[0].area;
+            s.login_wipe_key_btn_rect = btn_cols[1].area;
+            var show_ui = btn_cols[0];
+            try show_ui.button(.{
+                .label = if (s.master_key_revealed != null) "Hide master key" else "Show master key",
+                .variant = .primary,
+                .focused = !s.busy and s.login_focus == .show_key,
+            }, show_ui.area);
+            var wipe_ui = btn_cols[1];
+            try wipe_ui.button(.{
+                .label = "Wipe master key",
+                .variant = .danger,
+                .focused = !s.busy and s.login_focus == .wipe_key,
+            }, wipe_ui.area);
         }
     }.render;
 
@@ -3169,19 +3294,31 @@ fn renderLogin(state: *State, ui: *tui.Ui) !void {
             "Never used jcloud before? Press F2 to create an account instead " ++
             "of logging in.\n\n" ++
             "Tip: paste (\u{2318}V / Ctrl+Shift+V) works in the fields."
+    else if (state.master_key_revealed != null)
+        "Master key revealed.\n\n" ++
+            "Write it down somewhere safe and keep it secret: anyone with it can " ++
+            "decrypt your files. Click Hide master key (or press Tab to reach it) " ++
+            "when you are done.\n\n" ++
+            "It is stored encrypted on this device and is never sent to the server."
     else
         "Welcome back.\n\n" ++
             "Enter your username and a fresh 6-digit code from your " ++
             "authenticator app. Any of your OTP secrets works.\n\n" ++
-            "Your master key is already saved encrypted on this device, so " ++
-            "no master-key entry is needed.\n\n" ++
+            "Your master key is already saved encrypted on this device. Use " ++
+            "Show master key to view it or Wipe master key to remove it from " ++
+            "this device.\n\n" ++
             "New here? Press F2 to create an account.";
 
     if (body.isCompact(100)) {
-        var parts = body.rows(2, .{ .{ .length = 11 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
-        try fields(state, &parts[0]);
-        var help_ui = parts[1];
-        try help_ui.paragraph(.{ .raw = help_text, .wrap = .word, .block = .{ .title = "Help", .border_type = .rounded } }, help_ui.area);
+        if (!state.needs_master and state.master_key_revealed != null) {
+            try fields(state, &body);
+        } else {
+            const fields_h: u16 = if (state.needs_master) 11 else 15;
+            var parts = body.rows(2, .{ .{ .length = fields_h }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+            try fields(state, &parts[0]);
+            var help_ui = parts[1];
+            try help_ui.paragraph(.{ .raw = help_text, .wrap = .word, .block = .{ .title = "Help", .border_type = .rounded } }, help_ui.area);
+        }
     } else {
         var cols = body.cols(2, .{ .{ .fill = 1 }, .{ .length = 46 } }, .{ .spacing = .{ .space = 1 } });
         try fields(state, &cols[0]);
@@ -3190,7 +3327,7 @@ fn renderLogin(state: *State, ui: *tui.Ui) !void {
     }
 
     var ft = layout[2];
-    renderFooter(state, &ft, "LOGIN", "Tab next · Enter log in · F2 create account · Esc quit");
+    renderFooter(state, &ft, "LOGIN", "Tab next · Enter log in/select · F2 create account · Esc quit");
 }
 
 fn fileRows(scratch: std.mem.Allocator, state: *State) []const []const u8 {
@@ -3982,4 +4119,49 @@ test "update screen offers a Yes/Update button" {
     try std.testing.expect(std.mem.indexOf(u8, snap, "v2.0.0") != null);
     try std.testing.expect(std.mem.indexOf(u8, snap, "jcloud-client-linux-x86_64.tar.gz") != null);
     try std.testing.expect(std.mem.indexOf(u8, snap, "Skip") != null);
+}
+
+test "login screen offers show and wipe master key buttons" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var state = State{
+        .alloc = alloc,
+        .io = io,
+        .user_input = tui.TextInputState.init(alloc),
+        .otp_input = tui.TextInputState.init(alloc),
+        .master_input = tui.TextInputState.init(alloc),
+        .create_user_input = tui.TextInputState.init(alloc),
+        .create_code_input = tui.TextInputState.init(alloc),
+        .up_path_input = tui.TextInputState.init(alloc),
+        .up_name_input = tui.TextInputState.init(alloc),
+        .down_path_input = tui.TextInputState.init(alloc),
+        .del_user_input = tui.TextInputState.init(alloc),
+        .del_otp_input = tui.TextInputState.init(alloc),
+        .share_acct_input = tui.TextInputState.init(alloc),
+        .share_expiry_input = tui.TextInputState.init(alloc),
+    };
+    defer state.deinit();
+    state.mode = .login;
+    state.needs_master = false;
+
+    var app = try tui.init(alloc, .{
+        .app = .{ .name = "jcloud client", .version = client.VERSION },
+        .io = io,
+        .backend = .{ .memory = .{ .width = 110, .height = 38 } },
+    });
+    defer app.deinit();
+
+    try app.draw(&state, render);
+    const snap = try app.snapshot();
+    try std.testing.expect(std.mem.indexOf(u8, snap, "Show master key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "Wipe master key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "saved encrypted on this device") != null);
+
+    const fake_key = "11111111111111111111111111111111111111111111";
+    state.master_key_revealed = try alloc.dupe(u8, fake_key);
+    try app.draw(&state, render);
+    const snap_revealed = try app.snapshot();
+    try std.testing.expect(std.mem.indexOf(u8, snap_revealed, "Hide master key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_revealed, fake_key) != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_revealed, "keep secret") != null);
 }

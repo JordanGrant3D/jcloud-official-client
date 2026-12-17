@@ -463,16 +463,26 @@ pub fn wipeLocalMasterKey(io: std.Io, allocator: std.mem.Allocator) void {
     const path = masterEncPath(allocator, dir) catch return;
     defer allocator.free(path);
     Io.Dir.deleteFileAbsolute(io, path) catch {};
+    const device_path = std.fs.path.join(allocator, &.{ dir, DEVICE_FILE }) catch return;
+    defer allocator.free(device_path);
+    Io.Dir.deleteFileAbsolute(io, device_path) catch {};
 }
 
 /// On a new device (no local encrypted master key) REQUIRE the user to
 /// input their master key (hidden), then store it at rest encrypted.
-
 pub fn hasLocalMasterKey(io: std.Io, allocator: std.mem.Allocator) bool {
     if (g_master_key_set) return true;
     const dir = configDir(allocator) catch return false;
     defer allocator.free(dir);
     return loadMasterKey(io, allocator, dir);
+}
+
+/// Return the locally stored master key as base58 text for local
+/// display. The caller owns the returned string and should zero it
+/// before freeing. Never sent over the network.
+pub fn localMasterKeyBase58(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
+    if (!hasLocalMasterKey(io, allocator)) return error.MasterKeyRequired;
+    return jp.base58Encode(allocator, &g_master_key);
 }
 
 /// Accept a master key typed by the user (TUI new-device flow):
@@ -535,7 +545,6 @@ pub fn serverSupportsSharing() bool {
 /// True when the server advertised any sharing support at all,
 /// including the old level-based protocol. Used only to explain
 /// *why* sharing is unavailable.
-
 /// Record the feature mask from an authentication success payload and
 /// return the account tier (0 for malformed/empty payloads). Legacy
 /// 4-byte payloads leave `server_features` at 0.
@@ -1116,6 +1125,89 @@ test "master key leak guard: raw and base58 forms blocked, clean payloads pass" 
     g_master_key_set = false;
     try std.testing.expect(!payloadContainsMasterKey(evil_raw));
     g_master_key_set = true;
+}
+
+test "localMasterKeyBase58 returns the local key" {
+    const alloc = std.testing.allocator;
+    for (&g_master_key, 0..) |*b, i| b.* = @intCast(i + 1);
+    g_master_key_set = true;
+    g_master_key_b58 = null;
+    defer {
+        if (g_master_key_b58) |b58| {
+            secureZero(b58);
+            std.heap.page_allocator.free(b58);
+            g_master_key_b58 = null;
+        }
+        secureZero(g_master_key[0..]);
+        g_master_key_set = false;
+    }
+
+    const shown = try localMasterKeyBase58(std.testing.io, alloc);
+    defer {
+        secureZero(shown);
+        alloc.free(shown);
+    }
+    const expected = try jp.base58Encode(alloc, &g_master_key);
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, shown);
+}
+
+test "persist, reveal, and wipe local master key" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("JCLOUD_CONFIG_DIR", dir);
+    const old_env = g_env;
+    g_env = &env;
+    defer g_env = old_env;
+    defer {
+        if (g_master_key_b58) |b58| {
+            secureZero(b58);
+            std.heap.page_allocator.free(b58);
+            g_master_key_b58 = null;
+        }
+        secureZero(g_master_key[0..]);
+        g_master_key_set = false;
+    }
+
+    var key: [MasterKey]u8 = undefined;
+    for (&key, 0..) |*b, i| b.* = @intCast(i + 1);
+    defer secureZero(key[0..]);
+
+    try persistMasterKey(io, alloc, key);
+    // Forget in-memory state so the next call has to load from disk.
+    secureZero(g_master_key[0..]);
+    g_master_key_set = false;
+    refreshMasterKeyB58Cache();
+
+    try std.testing.expect(hasLocalMasterKey(io, alloc));
+    const shown = try localMasterKeyBase58(io, alloc);
+    defer {
+        secureZero(shown);
+        alloc.free(shown);
+    }
+    const expected = try jp.base58Encode(alloc, &key);
+    defer {
+        secureZero(expected);
+        alloc.free(expected);
+    }
+    try std.testing.expectEqualStrings(expected, shown);
+
+    wipeLocalMasterKey(io, alloc);
+    try std.testing.expect(!hasLocalMasterKey(io, alloc));
+
+    const master_path = try masterEncPath(alloc, dir);
+    defer alloc.free(master_path);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.openFileAbsolute(io, master_path, .{}));
+    const device_path = try std.fs.path.join(alloc, &.{ dir, DEVICE_FILE });
+    defer alloc.free(device_path);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.openFileAbsolute(io, device_path, .{}));
 }
 
 test "setHost: valid hosts replace, invalid hosts keep the current one" {

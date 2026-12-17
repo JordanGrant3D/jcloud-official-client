@@ -128,7 +128,11 @@ encrypted connection:
 - **Log in**: username + 6-digit OTP code. On a **new device** (no
   master key stored here yet) a masked master-key field appears —
   paste your 256-bit base58 master key once; it is stored encrypted on
-  this device only and never sent to the server. `F2` switches to
+  this device only and never sent to the server. When a master key **is**
+  stored locally, the login screen offers **Show master key** (reveals
+  the base58 key, with a Hide toggle) and **Wipe master key** (deletes
+  the encrypted key and per-device key from this device, returning to
+  the new-device entry screen). `F2` switches to
   account creation: the username is checked for availability first (a
   taken name stops signup there), then the OTP secret is shown once to
   save in your authenticator app — as a scannable QR code rendered in
