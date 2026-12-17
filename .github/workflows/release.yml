@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }} ${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos
+            arch: x86_64
+            target: x86_64-macos
+            ext: ""
+          - os: macos
+            arch: arm64
+            target: aarch64-macos
+            ext: ""
+          - os: linux
+            arch: x86_64
+            target: x86_64-linux-musl
+            ext: ""
+          - os: linux
+            arch: arm64
+            target: aarch64-linux-musl
+            ext: ""
+          - os: windows
+            arch: x86_64
+            target: x86_64-windows-gnu
+            ext: ".exe"
+          - os: windows
+            arch: arm64
+            target: aarch64-windows-gnu
+            ext: ".exe"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build
+        working-directory: client
+        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext="${{ matrix.ext }}"
+          name="jcloud-client-${{ matrix.os }}-${{ matrix.arch }}"
+          binary="client/zig-out/bin/client${ext}"
+          mkdir -p dist
+
+          if [ "${{ matrix.os }}" = "windows" ]; then
+            cp "$binary" "dist/${name}.exe"
+            (cd dist && zip -9 "${name}.zip" "${name}.exe")
+            rm "dist/${name}.exe"
+          else
+            cp "$binary" "dist/${name}"
+            chmod +x "dist/${name}"
+            tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+            rm "dist/${name}"
+          fi
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jcloud-client-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Create GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum ./* > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*

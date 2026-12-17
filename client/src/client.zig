@@ -6,6 +6,7 @@
 //! (jnet, jprotocol, jqueue, jvalidate/TypeHelper, jtotp).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const client_tui = @import("client_tui.zig");
 const jn = @import("jnet");
@@ -2021,13 +2022,15 @@ fn runMain(init: std.process.Init) !void {
 
     // Socket writes raise SIGPIPE when the server has already
     // disconnected: ignore it so a dead server can never kill the
-    // client mid-request.
-    const ign = posix.Sigaction{
-        .handler = .{ .handler = @ptrFromInt(1) }, // SIG_IGN
-        .mask = posix.sigemptyset(),
-        .flags = 0,
-    };
-    posix.sigaction(posix.SIG.PIPE, &ign, null);
+    // client mid-request. Windows has no SIGPIPE.
+    if (builtin.os.tag != .windows) {
+        const ign = posix.Sigaction{
+            .handler = .{ .handler = @ptrFromInt(1) }, // SIG_IGN
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        };
+        posix.sigaction(posix.SIG.PIPE, &ign, null);
+    }
 
     const args = try init.minimal.args.toSlice(allocator);
 
