@@ -3997,7 +3997,7 @@ pub fn run(init: std.process.Init, headless: bool) !void {
     freeParams(alloc, state.params);
 
     if (state.update_restart) {
-        const exe_path = try std.process.executablePathAlloc(io, alloc);
+        const exe_path = try update_mod.executablePathAlloc(io, alloc);
         defer alloc.free(exe_path);
         const raw_args = try init.minimal.args.toSlice(init.arena.allocator());
         const argv = try alloc.alloc([]const u8, @max(raw_args.len, 1));
