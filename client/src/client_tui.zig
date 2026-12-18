@@ -155,7 +155,7 @@ fn opErrorText(e: anyerror) ?[]const u8 {
     if (e == error.ServerRejected) return "Server rejected the request.";
     if (e == error.NoSuchFile) return "The server has no file with that name.";
     if (e == error.AccountDeleted) {
-        return "OTP verification failed. The pending account was deleted on the server; start again with a new signup.";
+        return "OTP verification failed. No account was created; start again with a new signup.";
     }
     if (e == error.SharedReadOnly) {
         return "That file is shared with you read-only; only its owner can change its contents.";
@@ -419,8 +419,8 @@ fn doCreate1(state: *State, p: JobParams) JobResult {
     }
 
     // Ask the server to issue the OTP secret. Still no account:
-    // the server remembers it on this connection for 5 seconds;
-    // create_account is only sent after the code is filled in.
+    // the server remembers it on this connection; create_account
+    // is only sent after the code is filled in.
     client.sendPacket(conn, alloc, .signup_secret, p.username) catch |e| {
         return errResult(alloc, .create1, "Create account failed", e);
     };
@@ -472,15 +472,9 @@ fn doCreate2(state: *State, p: JobParams) JobResult {
         return res;
     };
     // The create_account command is sent only now that the OTP code
-    // has been filled in: signup_confirm first (starts the server's
-    // 5-second completion window at this submit click — time spent
-    // scanning the QR code does not count), then
-    // `create_account` with `username\n<code>`.
-    client.sendPacket(conn, alloc, .signup_confirm, p.username) catch |e| {
-        res.err = e;
-        res.message = std.fmt.allocPrint(alloc, "Verification failed: {s}", .{client.friendlyErrorName(e)}) catch "";
-        return res;
-    };
+    // has been filled in: payload `username\n<code>`. The server
+    // verifies the code against the in-memory signup secret and only
+    // persists the account if it matches.
     const payload = std.fmt.allocPrint(alloc, "{s}\n{s}", .{ p.username, p.otp }) catch |e| {
         res.err = e;
         res.message = std.fmt.allocPrint(alloc, "Verification failed: {s}", .{client.friendlyErrorName(e)}) catch "";
@@ -517,15 +511,15 @@ fn doCreate2(state: *State, p: JobParams) JobResult {
             return res;
         },
         .failure, .otp_timeout => {
-            // Wrong code or the 5-second window expired: no account
-            // was created and the pending secret is forgotten
-            // server-side. Nothing was saved on this device either
-            // (the in-memory master key was never persisted).
+            // Wrong code (or no signup secret): no account was
+            // created and nothing was written to the server DB.
+            // Nothing was saved on this device either (the in-memory
+            // master key was never persisted).
             res.err = error.AccountDeleted;
             res.create_account_deleted = true;
             res.has_pending_master = false;
             std.crypto.secureZero(u8, @volatileCast(res.pending_master[0..]));
-            res.message = alloc.dupe(u8, "OTP verification failed or the 5-second window expired. No account was created — sign up again to retry.") catch "";
+            res.message = alloc.dupe(u8, "OTP verification failed. No account was created — sign up again to retry.") catch "";
             return res;
         },
         else => {
@@ -1852,7 +1846,7 @@ fn applyResult(state: *State, res: *JobResult) void {
                         "Scan the QR code with your authenticator app, or copy the secret manually."
                     else
                         "Add the secret or otpauth URI above to your authenticator app manually.";
-                    const notice = std.fmt.allocPrint(state.alloc, "Save this OTP secret in your authenticator app (shown once):\n\n{s}\n\notpauth URI:\n{s}\n\n{s}\n\nThen enter the 6-digit code below when you're ready — the 5-second window starts when you submit it. One chance only: a wrong code creates nothing — sign up again to retry.", .{ b32, uri, qr_hint }) catch "";
+                    const notice = std.fmt.allocPrint(state.alloc, "Save this OTP secret in your authenticator app (shown once):\n\n{s}\n\notpauth URI:\n{s}\n\n{s}\n\nThen enter the 6-digit code below when you're ready. One chance only: a wrong code creates nothing — sign up again to retry.", .{ b32, uri, qr_hint }) catch "";
                     defer if (notice.len > 0) state.alloc.free(notice);
                     state.setNotice(notice);
                 } else {
@@ -3630,7 +3624,7 @@ fn renderCreate(state: *State, ui: *tui.Ui) !void {
         var help_ui = parts[1];
         try help_ui.paragraph(.{
             .raw = "No password — jcloud logs in with one-time codes only.\n\n" ++
-                "Press Enter and your username is checked first — if it is taken, signup stops there. Otherwise the server issues you a fresh OTP secret (shown once, to save in your authenticator app) and remembers it on this connection: scan the QR code unhurried, then submit the code — the 5-second completion window starts at that submit click, and the account is then created. This device also generates your 256-bit master key; it is shown once after signup succeeds, and kept encrypted on this device. The master key is never sent to the server.\n\n" ++
+                "Press Enter and your username is checked first — if it is taken, signup stops there. Otherwise the server issues you a fresh OTP secret (shown once, to save in your authenticator app) and remembers it on this connection: scan the QR code unhurried, then submit the code — the account is only created if that code verifies. This device also generates your 256-bit master key; it is shown once after signup succeeds, and kept encrypted on this device. The master key is never sent to the server.\n\n" ++
                 "Write both secrets down somewhere safe: without the master key your files cannot be decrypted, on any device.",
             .wrap = .word,
             .block = .{ .title = "How signup works", .border_type = .rounded },
@@ -3685,7 +3679,7 @@ fn renderCreate(state: *State, ui: *tui.Ui) !void {
     var ft = layout[2];
     const right: []const u8 = switch (state.create_phase) {
         .username => "Enter check username + create · F2 log in instead",
-        .code => "Enter verify code · 5s window starts on submit",
+        .code => "Enter verify code",
         .done => "Enter continue to your files",
     };
     renderFooter(state, &ft, "SIGNUP", right);

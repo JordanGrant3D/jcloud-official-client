@@ -137,9 +137,9 @@ encrypted connection:
   taken name stops signup there), then the OTP secret is shown once to
   save in your authenticator app — as a scannable QR code rendered in
   the terminal by the client itself (no external tool needed) — and
-  account creation is sent only once you fill in the code (the 5-second
-  completion window starts at that submit, so scanning the QR code
-  first does not count against you). The freshly generated master key
+  account creation is sent only once you fill in the code; the server
+  verifies it against the OTP secret and only creates the account if
+  it matches). The freshly generated master key
   is then shown once to write down.
 - **Files**: decrypted names + sizes, account tier/storage pane,
   `r` refresh. Keys: `u` upload (path field with `~` expansion, an
@@ -240,9 +240,9 @@ service side; the client surfaces the relevant errors in the TUI.
   availability first (`username_check`), issues the OTP secret with no
   account yet (`signup_secret`, remembered on the connection), and the
   client sends `create_account` (`username\n<code>`) only once the
-  code is filled in — the **5-second completion window starts at that
-  submit** (`signup_confirm`), so time spent scanning the QR code does
-  not count; a wrong code creates nothing. Account deletion
+  code is filled in; the server verifies it against that secret and
+  only creates the account on a correct code — a wrong code writes
+  nothing. Account deletion
   (`delete_account`) requires login plus a correct OTP code checked
   server-side, and the client additionally requires typing the exact
   username. Per-IP/per-account OTP lockouts, throttling, packet caps,

@@ -81,16 +81,10 @@ pub const Kind = enum(u8) {
     username_check = 35,
     /// Client -> server, unauthenticated: payload is a username;
     /// replies `totp_secret` (the signup OTP secret, base58) and
-    /// remembers it on this connection. No account exists until the
-    /// final `create_account` (`username\n<otp code>`) completes it
-    /// within a 5-second window — see `signup_confirm`.
+    /// remembers it on this connection. No account exists until
+    /// `create_account` (`username\n<otp code>`) verifies a code
+    /// against it and persists the account.
     signup_secret = 36,
-    /// Client -> server, unauthenticated, no reply: sent the moment
-    /// the user submits the OTP code, right before the final
-    /// `create_account`. (Re)starts that 5-second completion window
-    /// at the click — time spent scanning the QR code before
-    /// submitting does not count. Applies once per issuance.
-    signup_confirm = 37,
     /// Client -> server, authenticated only: payload is a 6-digit
     /// OTP code for the connection's own account. On a correct code
     /// the server deletes the account and all its data, replies
@@ -107,7 +101,7 @@ pub const Kind = enum(u8) {
     /// Client -> server, authenticated only: payload is a username.
     /// Replies `share_key_response` (payload = the account's 32-byte
     /// share public key) or `failure` when there is no such
-    /// (confirmed) account or it has published no share key yet.
+    /// account or it has published no share key yet.
     share_key_request = 40,
     /// Server -> client: payload is a 32-byte X25519 public key.
     share_key_response = 41,
