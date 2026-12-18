@@ -30,10 +30,10 @@ in whole packets and the cryptography around them.
   `queue_ping`, `queued`, `get_id`, `tier_info`,
   `settings_updated`, `data_size` (server announces a blob's exact
   stored size as LE64 at the start of every `req_data` transfer),
-  `username_check`, `signup_secret`, `signup_confirm` (deferred
-  signup: availability pre-flight, then a connection-held OTP
-  secret completed by `create_account` carrying `username\n<code>`
-  within 5 seconds of the `signup_confirm` submit signal),
+  `username_check`, `signup_secret` (deferred signup: availability
+  pre-flight, then a connection-held OTP secret verified by
+  `create_account` carrying `username\n<code>` — the account is
+  persisted only if the code matches),
   `delete_account` (authenticated; OTP-verified self-deletion),
   `share_key` / `share_key_request` / `share_key_response` (publish
   and fetch an account's X25519 share public key), `share_add` /

@@ -452,8 +452,8 @@ fn setMasterKey(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, key: 
 
 /// Forget the on-device master key completely: zero the globals
 /// and delete the at-rest-encrypted file. Used when a signup's OTP
-/// check fails (the server deletes the pending account, so this
-/// device forgets it too, like it never happened).
+/// check fails (no account was created server-side, so this device
+/// forgets the key too, like it never happened).
 pub fn wipeLocalMasterKey(io: std.Io, allocator: std.mem.Allocator) void {
     secureZero(g_master_key[0..]);
     g_master_key_set = false;
