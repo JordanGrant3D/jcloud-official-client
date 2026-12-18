@@ -62,6 +62,19 @@ jobs:
         with:
           version: 0.17.1
 
+      - name: Verify client version matches release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG#v}"
+          grep -q "pub const VERSION = \"${tag}\";" client/src/client.zig || {
+            echo "client.zig VERSION does not match release tag ${RELEASE_TAG}" >&2
+            grep "pub const VERSION" client/src/client.zig >&2 || true
+            exit 1
+          }
+
       - name: Build
         working-directory: client
         run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
