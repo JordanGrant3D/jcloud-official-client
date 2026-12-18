@@ -1392,7 +1392,6 @@ const State = struct {
     update_worker: ?std.Thread = null,
     update_done: std.atomic.Value(bool) = .init(false),
     update_outcome: ?UpdateOutcome = null,
-    update_restart: bool = false,
     update_btn_rect: tui.Rect = tui.Rect.zero,
     update_skip_btn_rect: tui.Rect = tui.Rect.zero,
 
@@ -1675,7 +1674,6 @@ fn startUpdateCheck(state: *State) void {
     state.mode = .update;
     state.update_phase = .checking;
     state.update_focus = .skip;
-    state.update_restart = false;
     clearUpdateError(state);
     clearUpdateRelease(state);
     state.update_done.store(false, .release);
@@ -1747,7 +1745,6 @@ fn pollUpdate(state: *State, app: *tui.App) void {
             state.prog_total.store(0, .release);
             if (state.mode == .update and state.update_phase == .downloading) {
                 state.update_phase = .ready;
-                state.update_restart = true;
                 app.quit();
             }
         },
@@ -2588,8 +2585,8 @@ fn doLogout(state: *State) void {
 
 fn onEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
     if (event.isCtrlC()) {
-        // Once an update download is in progress, let it finish and restart
-        // instead of exiting between replacing the binary and restarting.
+        // Once an update download is in progress, let it finish and shut
+        // down instead of exiting in the middle of replacing the binary.
         if (state.mode == .update and (state.update_phase == .downloading or state.update_phase == .ready)) {
             return true;
         }
@@ -3121,7 +3118,7 @@ fn renderUpdate(state: *State, ui: *tui.Ui) !void {
                     break :blk std.fmt.allocPrint(scratch, "A new version of the jcloud client is available!\n\n" ++
                         "Current version: v{s}\n" ++
                         "Latest version: {s}\n\n" ++
-                        "Click Yes to download the update for this computer ({s}), replace the running client, and restart automatically. Your files, login and master key are not affected.\n\n" ++
+                        "Click Yes to download the update for this computer ({s}) and replace the running client. The client will close when the update is installed; start it again to use the new version. Your files, login and master key are not affected.\n\n" ++
                         "Click Skip to keep using version v{s}.", .{ client.VERSION, rel.tag, platform_name, client.VERSION }) catch "";
                 }
                 break :blk "A new version of the jcloud client is available.";
@@ -3174,7 +3171,7 @@ fn renderUpdate(state: *State, ui: *tui.Ui) !void {
             }
             break :blk std.fmt.allocPrint(scratch, "Downloading update… {s}", .{done_s}) catch "Downloading update…";
         },
-        .ready => "Update installed — restarting…",
+        .ready => "Update installed — closing…",
     };
     try parts[2].paragraph(.{
         .raw = status_text,
@@ -3183,7 +3180,7 @@ fn renderUpdate(state: *State, ui: *tui.Ui) !void {
     }, parts[2].area);
 
     var ft = layout[2];
-    renderFooter(state, &ft, "UPDATE", "Yes updates and restarts · Esc skip");
+    renderFooter(state, &ft, "UPDATE", "Yes updates and closes · Esc skip");
 }
 
 fn renderLogin(state: *State, ui: *tui.Ui) !void {
@@ -3995,17 +3992,6 @@ pub fn run(init: std.process.Init, headless: bool) !void {
         state.result = null;
     }
     freeParams(alloc, state.params);
-
-    if (state.update_restart) {
-        const exe_path = try update_mod.executablePathAlloc(io, alloc);
-        defer alloc.free(exe_path);
-        const raw_args = try init.minimal.args.toSlice(init.arena.allocator());
-        const argv = try alloc.alloc([]const u8, @max(raw_args.len, 1));
-        defer alloc.free(argv);
-        for (raw_args, 0..) |arg, i| argv[i] = arg;
-        argv[0] = exe_path;
-        try update_mod.restart(io, exe_path, argv);
-    }
 }
 
 test "expandHomeWith: ~ expansion" {
