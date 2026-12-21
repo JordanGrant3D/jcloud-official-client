@@ -107,12 +107,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The Ultralight HTML GUI can only be built natively: the engine is a
-  # proprietary glibc SDK shipped per platform, so this runs on the
-  # matching runner with the SDK runtime fetched from a private draft
-  # release asset in this repository.
+  # The Ultralight HTML GUI is packaged for every desktop platform from
+  # this runner: Linux natively (the only target whose ABI matches the
+  # host) and Windows/macOS cross-compiled with -Dgui=true. The
+  # proprietary engine SDK comes from a private draft release asset in
+  # this repository. Linux ships the plain tarball (as before) plus an
+  # AppImage, Windows an NSIS installer .exe, macOS a .app bundle.
   build-gui:
-    name: Build linux x86_64 GUI (Ultralight)
+    name: Build Ultralight GUI (linux, windows, macos)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -137,11 +139,12 @@ jobs:
             grep "pub const VERSION" client/src/client.zig >&2 || true
             exit 1
           }
+          echo "VERSION=${tag}" >> "$GITHUB_ENV"
 
-      - name: Install X11 build dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libxcb1-dev
+          sudo apt-get install -y libx11-dev libxcb1-dev nsis squashfs-tools
 
       - name: Fetch Ultralight SDK runtime
         shell: bash
@@ -150,16 +153,24 @@ jobs:
         run: |
           set -euo pipefail
           gh release download ultralight-sdk-1.3.0 \
-            --pattern 'ultralight-sdk-1.3.0-linux-x64.tar.gz' \
+            --pattern 'ultralight-sdk-1.3.0-all-x64.tar.gz' \
             --dir "$RUNNER_TEMP/ul-sdk"
-          tar -xzf "$RUNNER_TEMP/ul-sdk/ultralight-sdk-1.3.0-linux-x64.tar.gz" \
+          tar -xzf "$RUNNER_TEMP/ul-sdk/ultralight-sdk-1.3.0-all-x64.tar.gz" \
             -C libs/ultralight-sdk
 
-      - name: Build
-        working-directory: client
-        run: zig build -Doptimize=ReleaseSafe
+      - name: Fetch appimagetool
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$RUNNER_TEMP/appimagetool"
 
-      - name: Package
+      - name: Build linux GUI
+        working-directory: client
+        run: |
+          rm -rf zig-out
+          zig build -Doptimize=ReleaseSafe
+
+      - name: Package linux GUI (tarball)
         shell: bash
         run: |
           set -euo pipefail
@@ -175,10 +186,64 @@ jobs:
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           rm -rf "$stage"
 
+      - name: Package linux GUI (AppImage)
+        shell: bash
+        run: |
+          set -euo pipefail
+          appdir="dist/jcloud-client.AppDir"
+          rm -rf "$appdir"
+          mkdir -p "$appdir"
+
+          cp client/zig-out/bin/client "$appdir/jcloud-client"
+          cp client/zig-out/bin/*.so "$appdir/"
+          cp -r client/zig-out/bin/resources "$appdir/"
+          install -m755 client/packaging/AppRun "$appdir/AppRun"
+          cp client/packaging/jcloud-client.desktop "$appdir/"
+          cp client/assets/jcloud-client.png "$appdir/jcloud-client.png"
+
+          ARCH=x86_64 "$RUNNER_TEMP/appimagetool" --appimage-extract-and-run \
+            "$appdir" "dist/jcloud-client-linux-x86_64-gui.AppImage"
+          rm -rf "$appdir"
+
+      - name: Build windows GUI
+        working-directory: client
+        run: |
+          rm -rf zig-out
+          zig build -Dtarget=x86_64-windows-gnu -Dgui=true -Doptimize=ReleaseSafe
+
+      - name: Package windows GUI (installer exe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          makensis -DVERSION="$VERSION" -DSRC="$PWD/client" -DDIST="$PWD/dist" \
+            client/packaging/windows.nsi
+
+      - name: Build macos GUI
+        working-directory: client
+        run: |
+          rm -rf zig-out
+          zig build -Dtarget=x86_64-macos -Dgui=true -Doptimize=ReleaseSafe
+
+      - name: Package macos GUI (.app)
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="dist/jcloud-client.app"
+          rm -rf "$app"
+          mkdir -p "$app/Contents/MacOS"
+
+          cp client/zig-out/bin/client "$app/Contents/MacOS/jcloud-client"
+          cp client/zig-out/bin/*.dylib "$app/Contents/MacOS/"
+          cp -r client/zig-out/bin/resources "$app/Contents/MacOS/"
+          sed "s/__VERSION__/${VERSION}/" client/packaging/Info.plist > "$app/Contents/Info.plist"
+
+          tar -C dist -czf dist/jcloud-client-macos-x86_64-gui.tar.gz jcloud-client.app
+          rm -rf "$app"
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: jcloud-client-linux-x86_64-gui
+          name: jcloud-client-gui
           path: dist/*
           if-no-files-found: error
           retention-days: 7
