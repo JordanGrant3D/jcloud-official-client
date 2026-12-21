@@ -9,7 +9,7 @@
 //! was given on the command line), login (with a masked master-key
 //! field on a new device), create account (OTP secret shown once,
 //! then master key shown once), file list with account/storage
-//! pane, upload (text fields plus a small local file browser),
+//! pane, upload (absolute path with the OS file browser when available),
 //! download, delete.
 //!
 //! Built on the `tui` library; its POSIX backend covers Linux and
@@ -24,6 +24,8 @@ const jvalidate = @import("jvalidate");
 const jtotp = @import("jtotp");
 const tui = @import("tui");
 const update_mod = @import("update.zig");
+const file_picker = @import("file_picker.zig");
+const build_options = @import("build_options");
 
 // ===========================================================================
 // Small helpers
@@ -1286,18 +1288,9 @@ const UpdateOutcome = struct {
 const LoginFocus = enum { username, otp, master, show_key, wipe_key };
 const DeleteFocus = enum { user, otp };
 const ShareFocus = enum { account, write_bool, expiry, confirm, shares };
-const UploadFocus = enum { path, remote_name, browser };
+const UploadFocus = enum { path, remote_name, browse };
+const DownloadFocus = enum { path, browse };
 const CreatePhase = enum { username, code, done };
-
-const BrowserEntry = struct {
-    name: []const u8,
-    is_dir: bool,
-};
-
-fn browserLessThan(_: void, a: BrowserEntry, b: BrowserEntry) bool {
-    if (a.is_dir != b.is_dir) return a.is_dir;
-    return std.mem.order(u8, a.name, b.name) == .lt;
-}
 
 const State = struct {
     alloc: std.mem.Allocator,
@@ -1307,6 +1300,11 @@ const State = struct {
     create_phase: CreatePhase = .username,
     login_focus: LoginFocus = .username,
     upload_focus: UploadFocus = .path,
+    download_focus: DownloadFocus = .path,
+    /// OS file picker detected for this session (see `file_picker.zig`).
+    env: ?*const std.process.Environ.Map = null,
+    picker_backend: file_picker.Backend = .none,
+    picker_detected: bool = false,
 
     /// No usable master key on this device yet: show the masked
     /// master-key field on the login screen.
@@ -1316,6 +1314,32 @@ const State = struct {
     master_key_revealed: ?[]u8 = null,
     login_show_key_btn_rect: tui.Rect = tui.Rect.zero,
     login_wipe_key_btn_rect: tui.Rect = tui.Rect.zero,
+    login_submit_btn_rect: tui.Rect = tui.Rect.zero,
+    login_create_btn_rect: tui.Rect = tui.Rect.zero,
+
+    create_primary_btn_rect: tui.Rect = tui.Rect.zero,
+    create_secondary_btn_rect: tui.Rect = tui.Rect.zero,
+
+    upload_submit_btn_rect: tui.Rect = tui.Rect.zero,
+    upload_browse_btn_rect: tui.Rect = tui.Rect.zero,
+    upload_back_btn_rect: tui.Rect = tui.Rect.zero,
+    download_submit_btn_rect: tui.Rect = tui.Rect.zero,
+    download_browse_btn_rect: tui.Rect = tui.Rect.zero,
+    download_back_btn_rect: tui.Rect = tui.Rect.zero,
+    delete_submit_btn_rect: tui.Rect = tui.Rect.zero,
+    delete_back_btn_rect: tui.Rect = tui.Rect.zero,
+    share_submit_btn_rect: tui.Rect = tui.Rect.zero,
+    share_revoke_btn_rect: tui.Rect = tui.Rect.zero,
+    share_back_btn_rect: tui.Rect = tui.Rect.zero,
+
+    files_refresh_btn_rect: tui.Rect = tui.Rect.zero,
+    files_upload_btn_rect: tui.Rect = tui.Rect.zero,
+    files_download_btn_rect: tui.Rect = tui.Rect.zero,
+    files_share_btn_rect: tui.Rect = tui.Rect.zero,
+    files_delete_btn_rect: tui.Rect = tui.Rect.zero,
+    files_delete_account_btn_rect: tui.Rect = tui.Rect.zero,
+    files_logout_btn_rect: tui.Rect = tui.Rect.zero,
+    files_quit_btn_rect: tui.Rect = tui.Rect.zero,
 
     user_input: tui.TextInputState,
     otp_input: tui.TextInputState,
@@ -1353,12 +1377,6 @@ const State = struct {
     files_list: tui.ListState = .{},
     files_inner: tui.Rect = .{},
     files_visible_rows: u16 = 10,
-
-    browser_dir: []const u8 = "",
-    browser_entries: []BrowserEntry = &.{},
-    browser_list: tui.ListState = .{},
-    browser_inner: tui.Rect = .{},
-    browser_visible_rows: u16 = 10,
 
     /// Download screen context (owned copies).
     dl_plain: ?[]u8 = null,
@@ -1424,7 +1442,6 @@ const State = struct {
         self.share_expiry_input.deinit();
         self.clearShareContext();
         freeFiles(self.alloc, self.files);
-        freeBrowser(self);
         if (self.dl_plain) |s| self.alloc.free(s);
         if (self.dl_server) |s| self.alloc.free(s);
         if (self.message) |m| self.alloc.free(m);
@@ -1515,62 +1532,6 @@ const State = struct {
         self.share_confirm = false;
     }
 };
-
-fn freeBrowser(state: *State) void {
-    for (state.browser_entries) |e| state.alloc.free(e.name);
-    state.alloc.free(state.browser_entries);
-    state.browser_entries = &.{};
-    state.alloc.free(state.browser_dir);
-    state.browser_dir = "";
-    state.browser_list.select(null);
-}
-
-/// (Re)load a directory into the upload browser. Never fails the
-/// app: problems land in the message line.
-fn loadBrowser(state: *State, dir_owned: []const u8) void {
-    freeBrowser(state);
-    state.browser_dir = dir_owned;
-
-    var dir = std.Io.Dir.openDirAbsolute(state.io, dir_owned, .{ .iterate = true }) catch {
-        state.setMessage(true, "Cannot open directory '{s}'.", .{dir_owned});
-        return;
-    };
-    defer dir.close(state.io);
-
-    var entries = std.ArrayList(BrowserEntry).empty;
-    // Same pattern as the refresh list: empty after toOwnedSlice.
-    defer {
-        for (entries.items) |e| state.alloc.free(e.name);
-        entries.deinit(state.alloc);
-    }
-    var it = dir.iterate();
-    while (it.next(state.io) catch null) |entry| {
-        if (entry.name.len == 0) continue;
-        if (entry.name[0] == '.') continue; // keep the picker tidy
-        const nm = state.alloc.dupe(u8, entry.name) catch continue;
-        entries.append(state.alloc, .{
-            .name = nm,
-            .is_dir = entry.kind == .directory,
-        }) catch {
-            state.alloc.free(nm);
-            continue;
-        };
-    }
-    const owned = entries.toOwnedSlice(state.alloc) catch return;
-    std.mem.sort(BrowserEntry, owned, {}, browserLessThan);
-    state.browser_entries = owned;
-    if (browserRowCount(state) > 0) state.browser_list.select(0);
-}
-
-/// Rows shown in the browser list: an optional "../" parent row
-/// followed by the directory entries.
-fn browserRowCount(state: *State) usize {
-    return state.browser_entries.len + @as(usize, if (browserHasParent(state)) @intCast(1) else 0);
-}
-
-fn browserHasParent(state: *State) bool {
-    return std.fs.path.dirname(state.browser_dir) != null;
-}
 
 fn workerMain(state: *State) void {
     const res = runJob(state, state.params);
@@ -2068,6 +2029,13 @@ fn isEnterPress(event: tui.Event) bool {
     };
 }
 
+fn isLeftClick(event: tui.Event, rect: tui.Rect) bool {
+    return switch (event) {
+        .mouse => |m| m.isLeftClickInside(rect),
+        else => false,
+    };
+}
+
 fn feedInput(state: *State, input: *tui.TextInputState, event: tui.Event) tui.InputAction {
     const act = input.handleEvent(event, true) catch return .none;
     if (act == .changed) state.clearMessage();
@@ -2185,6 +2153,26 @@ fn openCreate(state: *State) void {
     }
 }
 
+fn createBackToLogin(state: *State) void {
+    if (state.has_pending_master) {
+        std.crypto.secureZero(u8, @volatileCast(state.pending_master[0..]));
+        state.has_pending_master = false;
+    }
+    state.mode = .login;
+    state.create_phase = .username;
+    state.clearNotice();
+    state.clearQr();
+    state.clearMessage();
+}
+
+fn finishCreate(state: *State) void {
+    state.mode = .files;
+    state.clearNotice();
+    state.clearQr();
+    state.clearMessage();
+    startRefresh(state, false);
+}
+
 fn submitCreate1(state: *State) void {
     const username = trim(state.create_user_input.text());
     if (!jvalidate.username(username)) {
@@ -2237,11 +2225,131 @@ fn submitCreate2(state: *State) void {
     secureWipeInput(&state.create_code_input);
 }
 
+fn refreshPickerState(state: *State) void {
+    state.picker_backend = file_picker.detect(state.io, state.env);
+    state.picker_detected = true;
+}
+
+fn pickerAvailable(state: *State) bool {
+    if (!state.picker_detected) refreshPickerState(state);
+    return state.picker_backend != .none;
+}
+
+/// Directory to start a native picker in, derived from the current path
+/// field when possible, otherwise the user's home directory. Owned.
+fn pickerInitialDir(state: *State, text: []const u8) ?[]u8 {
+    const trimmed = trim(text);
+    if (trimmed.len > 0) {
+        if (expandHome(state.alloc, trimmed)) |expanded| {
+            defer state.alloc.free(expanded);
+            switch (pathKind(state.io, expanded)) {
+                .dir => return state.alloc.dupe(u8, expanded) catch null,
+                else => {
+                    if (std.fs.path.dirname(expanded)) |parent| {
+                        if (parent.len > 0 and pathKind(state.io, parent) == .dir) {
+                            return state.alloc.dupe(u8, parent) catch null;
+                        }
+                    }
+                },
+            }
+        } else |_| {}
+    }
+    const home = client.homeDir(state.alloc) orelse return null;
+    defer state.alloc.free(home);
+    if (pathKind(state.io, home) == .dir) return state.alloc.dupe(u8, home) catch null;
+    return null;
+}
+
+fn browseUploadFile(state: *State) void {
+    if (!pickerAvailable(state)) {
+        state.upload_focus = .path;
+        state.setMessage(false, "No system file browser was found. Type the absolute path above.", .{});
+        return;
+    }
+    const initial_dir = pickerInitialDir(state, state.up_path_input.text());
+    defer if (initial_dir) |dir| state.alloc.free(dir);
+    const result = file_picker.pick(state.alloc, state.io, state.picker_backend, .open_file, .{
+        .title = "Choose a file to upload",
+        .initial_dir = initial_dir,
+    }) catch {
+        state.setMessage(true, "Could not open the system file browser. Type the absolute path above.", .{});
+        return;
+    };
+    switch (result) {
+        .selected => |path| {
+            defer state.alloc.free(path);
+            state.up_path_input.setText(path) catch {
+                state.setMessage(true, "Out of memory.", .{});
+                return;
+            };
+            if (state.up_name_input.text().len == 0) {
+                const base = std.fs.path.basename(path);
+                if (base.len > 0) state.up_name_input.setText(base) catch {};
+            }
+            state.upload_focus = .path;
+            state.clearMessage();
+        },
+        .cancelled => {},
+        .unavailable => {
+            state.picker_backend = .none;
+            state.picker_detected = true;
+            state.upload_focus = .path;
+            state.setMessage(true, "The system file browser is unavailable. Type the absolute path above.", .{});
+        },
+    }
+}
+
+fn defaultDownloadName(state: *State) []const u8 {
+    const trimmed = trim(state.down_path_input.text());
+    if (trimmed.len > 0) {
+        const base = std.fs.path.basename(trimmed);
+        if (base.len > 0) return base;
+    }
+    return state.dl_plain orelse "";
+}
+
+fn browseDownloadFile(state: *State) void {
+    if (!pickerAvailable(state)) {
+        state.download_focus = .path;
+        state.setMessage(false, "No system file browser was found. Type the absolute destination path above.", .{});
+        return;
+    }
+    const initial_dir = pickerInitialDir(state, state.down_path_input.text());
+    defer if (initial_dir) |dir| state.alloc.free(dir);
+    const result = file_picker.pick(state.alloc, state.io, state.picker_backend, .save_file, .{
+        .title = "Save download as",
+        .initial_dir = initial_dir,
+        .default_name = defaultDownloadName(state),
+    }) catch {
+        state.setMessage(true, "Could not open the system file browser. Type the absolute destination path above.", .{});
+        return;
+    };
+    switch (result) {
+        .selected => |path| {
+            defer state.alloc.free(path);
+            state.down_path_input.setText(path) catch {
+                state.setMessage(true, "Out of memory.", .{});
+                return;
+            };
+            state.download_focus = .path;
+            state.clearMessage();
+        },
+        .cancelled => {},
+        .unavailable => {
+            state.picker_backend = .none;
+            state.picker_detected = true;
+            state.download_focus = .path;
+            state.setMessage(true, "The system file browser is unavailable. Type the absolute destination path above.", .{});
+        },
+    }
+}
+
 fn openUpload(state: *State) void {
     if (state.has_acct and state.acct_tier == 0) {
         state.setMessage(true, "Free tier accounts cannot store files. Ask an admin for a paid tier to upload.", .{});
         return;
     }
+    refreshPickerState(state);
     state.mode = .upload;
     state.upload_focus = .path;
     state.pending_delete = false;
@@ -2254,47 +2362,6 @@ fn openUpload(state: *State) void {
     defer if (home_slash.len > 0) state.alloc.free(home_slash);
     state.up_path_input.setText(home_slash) catch {};
     state.up_name_input.setText("") catch {};
-    const dir_copy = state.alloc.dupe(u8, home) catch "/";
-    loadBrowser(state, dir_copy);
-}
-
-fn syncBrowserToPath(state: *State) void {
-    const expanded = expandHome(state.alloc, trim(state.up_path_input.text())) catch return;
-    defer state.alloc.free(expanded);
-    const target: []const u8 = blk: {
-        switch (pathKind(state.io, expanded)) {
-            .dir => break :blk expanded,
-            else => break :blk std.fs.path.dirname(expanded) orelse "/",
-        }
-    };
-    if (std.mem.eql(u8, target, state.browser_dir)) return;
-    const copy = state.alloc.dupe(u8, target) catch return;
-    loadBrowser(state, copy);
-}
-
-fn browserSelect(state: *State) void {
-    const sel = state.browser_list.selected orelse return;
-    if (sel >= browserRowCount(state)) return;
-    const offset: usize = if (browserHasParent(state)) 1 else 0;
-    if (offset == 1 and sel == 0) {
-        const parent = std.fs.path.dirname(state.browser_dir) orelse "/";
-        const copy = state.alloc.dupe(u8, parent) catch return;
-        loadBrowser(state, copy);
-        return;
-    }
-    const entry = state.browser_entries[sel - offset];
-    if (entry.is_dir) {
-        const joined = std.fs.path.join(state.alloc, &.{ state.browser_dir, entry.name }) catch return;
-        loadBrowser(state, joined);
-        return;
-    }
-    const joined = std.fs.path.join(state.alloc, &.{ state.browser_dir, entry.name }) catch return;
-    defer state.alloc.free(joined);
-    state.up_path_input.setText(joined) catch {};
-    if (state.up_name_input.text().len == 0) {
-        state.up_name_input.setText(entry.name) catch {};
-    }
-    state.setMessage(false, "Selected {s} — press Enter on the name/path field (or Tab there) to upload.", .{entry.name});
 }
 
 fn submitUpload(state: *State) void {
@@ -2304,12 +2371,12 @@ fn submitUpload(state: *State) void {
     };
     if (expanded.len == 0) {
         state.alloc.free(expanded);
-        state.setMessage(true, "Enter the local file's full path (or pick one in the browser below).", .{});
+        state.setMessage(true, "Enter the local file's full absolute path.", .{});
         state.upload_focus = .path;
         return;
     }
     if (pathKind(state.io, expanded) != .file) {
-        state.setMessage(true, "'{s}' is not a readable file. Pick a file in the browser or fix the path.", .{expanded});
+        state.setMessage(true, "'{s}' is not a readable file. Fix the path.", .{expanded});
         state.alloc.free(expanded);
         return;
     }
@@ -2336,6 +2403,7 @@ fn openDownload(state: *State) void {
         state.setMessage(true, "No file selected to download.", .{});
         return;
     };
+    refreshPickerState(state);
     state.clearDownloadContext();
     state.dl_plain = state.alloc.dupe(u8, f.plain) catch null;
     state.dl_server = state.alloc.dupe(u8, f.server_name) catch null;
@@ -2353,7 +2421,16 @@ fn openDownload(state: *State) void {
     defer state.alloc.free(dest);
     state.down_path_input.setText(dest) catch {};
     state.mode = .download;
+    state.download_focus = .path;
     state.clearMessage();
+}
+
+fn startDownloadFromSelection(state: *State) void {
+    if (state.selectedFile() != null) {
+        openDownload(state);
+    } else {
+        state.setMessage(true, "No file selected to download. Press 'r' to refresh the list.", .{});
+    }
 }
 
 fn submitDownload(state: *State) void {
@@ -2559,6 +2636,26 @@ fn submitShare(state: *State) void {
     };
 }
 
+fn revokeSelectedShare(state: *State) void {
+    const sel = state.share_list.selected orelse return;
+    if (sel >= state.share_entries.len or state.share_ctx_server == null) return;
+    const entry = state.share_entries[sel];
+    const acct_copy = state.alloc.dupe(u8, entry.other) catch return;
+    const server_copy = state.alloc.dupe(u8, state.share_ctx_server.?) catch {
+        state.alloc.free(acct_copy);
+        return;
+    };
+    startJob(state, .{
+        .kind = .share_revoke,
+        .share_account = acct_copy,
+        .server_name = server_copy,
+    }) catch |e| {
+        state.alloc.free(acct_copy);
+        state.alloc.free(server_copy);
+        state.setMessage(true, "Could not revoke share: {s}", .{@errorName(e)});
+    };
+}
+
 fn doLogout(state: *State) void {
     const cur = state.alloc.dupe(u8, client.currentUsername()) catch null;
     defer if (cur) |c| state.alloc.free(c);
@@ -2723,9 +2820,11 @@ fn onUpdateEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
 }
 
 fn onLoginEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
+    _ = app;
     if (event.isEscape()) {
-        app.quit();
-        return false;
+        // Escape never quits the program; use q or Ctrl+C for that.
+        state.clearMessage();
+        return true;
     }
     if (isF2Press(event)) {
         openCreate(state);
@@ -2737,6 +2836,14 @@ fn onLoginEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
     }
     if (isBackTabPress(event)) {
         cycleLoginFocus(state, false);
+        return true;
+    }
+    if (isLeftClick(event, state.login_submit_btn_rect)) {
+        submitLogin(state);
+        return true;
+    }
+    if (isLeftClick(event, state.login_create_btn_rect)) {
+        openCreate(state);
         return true;
     }
     if (!state.needs_master) {
@@ -2775,22 +2882,10 @@ fn onLoginEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
 fn onCreateEvent(state: *State, event: tui.Event) !bool {
     if (event.isEscape()) {
         if (state.create_phase == .done) {
-            state.mode = .files;
-            state.clearNotice();
-            state.clearQr();
-            state.clearMessage();
-            startRefresh(state, false);
+            finishCreate(state);
             return true;
         }
-        if (state.has_pending_master) {
-            std.crypto.secureZero(u8, @volatileCast(state.pending_master[0..]));
-            state.has_pending_master = false;
-        }
-        state.mode = .login;
-        state.create_phase = .username;
-        state.clearNotice();
-        state.clearQr();
-        state.clearMessage();
+        createBackToLogin(state);
         return true;
     }
     if (isF2Press(event)) {
@@ -2801,6 +2896,19 @@ fn onCreateEvent(state: *State, event: tui.Event) !bool {
         return true;
     }
     if (isTabPress(event) or isBackTabPress(event)) return true;
+
+    if (isLeftClick(event, state.create_secondary_btn_rect)) {
+        createBackToLogin(state);
+        return true;
+    }
+    if (isLeftClick(event, state.create_primary_btn_rect)) {
+        switch (state.create_phase) {
+            .username => submitCreate1(state),
+            .code => submitCreate2(state),
+            .done => finishCreate(state),
+        }
+        return true;
+    }
 
     switch (state.create_phase) {
         .username => {
@@ -2813,11 +2921,7 @@ fn onCreateEvent(state: *State, event: tui.Event) !bool {
         },
         .done => {
             if (isEnterPress(event)) {
-                state.mode = .files;
-                state.clearNotice();
-                state.clearQr();
-                state.clearMessage();
-                startRefresh(state, false);
+                finishCreate(state);
             }
         },
     }
@@ -2825,7 +2929,44 @@ fn onCreateEvent(state: *State, event: tui.Event) !bool {
 }
 
 fn onFilesEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
-    if (event.isEscape() or event.isChar('q')) {
+    if (event.isChar('q')) {
+        app.quit();
+        return false;
+    }
+    if (event.isEscape()) {
+        // Escape never quits the program; q or Ctrl+C still do.
+        state.clearMessage();
+        return true;
+    }
+    if (isLeftClick(event, state.files_refresh_btn_rect)) {
+        startRefresh(state, true);
+        return true;
+    }
+    if (isLeftClick(event, state.files_upload_btn_rect)) {
+        openUpload(state);
+        return true;
+    }
+    if (isLeftClick(event, state.files_download_btn_rect)) {
+        startDownloadFromSelection(state);
+        return true;
+    }
+    if (isLeftClick(event, state.files_share_btn_rect)) {
+        openShare(state);
+        return true;
+    }
+    if (isLeftClick(event, state.files_delete_btn_rect)) {
+        submitDelete(state);
+        return true;
+    }
+    if (isLeftClick(event, state.files_delete_account_btn_rect)) {
+        openDeleteAccount(state);
+        return true;
+    }
+    if (isLeftClick(event, state.files_logout_btn_rect)) {
+        doLogout(state);
+        return true;
+    }
+    if (isLeftClick(event, state.files_quit_btn_rect)) {
         app.quit();
         return false;
     }
@@ -2838,11 +2979,7 @@ fn onFilesEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
         return true;
     }
     if (event.isChar('d')) {
-        if (state.selectedFile() != null) {
-            openDownload(state);
-        } else {
-            state.setMessage(true, "No file selected to download. Press 'r' to refresh the list.", .{});
-        }
+        startDownloadFromSelection(state);
         return true;
     }
     if (event.isChar('x')) {
@@ -2872,6 +3009,26 @@ fn onFilesEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
     return true;
 }
 
+fn cycleUploadFocus(state: *State, forward: bool) void {
+    const fields: []const UploadFocus = if (pickerAvailable(state))
+        &[_]UploadFocus{ .path, .remote_name, .browse }
+    else
+        &[_]UploadFocus{ .path, .remote_name };
+    var idx: ?usize = null;
+    for (fields, 0..) |f, i| {
+        if (f == state.upload_focus) idx = i;
+    }
+    if (idx == null) {
+        state.upload_focus = .path;
+        return;
+    }
+    const cur = idx.?;
+    state.upload_focus = if (forward)
+        fields[(cur + 1) % fields.len]
+    else
+        fields[(cur + fields.len - 1) % fields.len];
+}
+
 fn onUploadEvent(state: *State, event: tui.Event) !bool {
     if (event.isEscape()) {
         state.mode = .files;
@@ -2879,22 +3036,28 @@ fn onUploadEvent(state: *State, event: tui.Event) !bool {
         return true;
     }
     if (isTabPress(event)) {
-        state.upload_focus = switch (state.upload_focus) {
-            .path => .remote_name,
-            .remote_name => .browser,
-            .browser => .path,
-        };
-        if (state.upload_focus == .browser) syncBrowserToPath(state);
+        cycleUploadFocus(state, true);
         return true;
     }
     if (isBackTabPress(event)) {
-        state.upload_focus = switch (state.upload_focus) {
-            .path => .browser,
-            .remote_name => .path,
-            .browser => .remote_name,
-        };
-        if (state.upload_focus == .browser) syncBrowserToPath(state);
+        cycleUploadFocus(state, false);
         return true;
+    }
+    if (isLeftClick(event, state.upload_submit_btn_rect)) {
+        submitUpload(state);
+        return true;
+    }
+    if (isLeftClick(event, state.upload_browse_btn_rect)) {
+        browseUploadFile(state);
+        return true;
+    }
+    if (isLeftClick(event, state.upload_back_btn_rect)) {
+        state.mode = .files;
+        state.clearMessage();
+        return true;
+    }
+    if (!pickerAvailable(state) and state.upload_focus == .browse) {
+        state.upload_focus = .path;
     }
     switch (state.upload_focus) {
         .path => {
@@ -2905,22 +3068,39 @@ fn onUploadEvent(state: *State, event: tui.Event) !bool {
             const act = feedInput(state, &state.up_name_input, event);
             if (act == .submitted) submitUpload(state);
         },
-        .browser => {
-            if (isEnterPress(event)) {
-                browserSelect(state);
-            } else {
-                _ = state.browser_list.handleEvent(event, browserRowCount(state), @max(@as(u16, 1), state.browser_visible_rows), state.browser_inner, true);
-            }
+        .browse => {
+            if (isEnterPress(event) or event.isChar(' ')) browseUploadFile(state);
         },
     }
     return true;
 }
 
 fn onDownloadEvent(state: *State, event: tui.Event) !bool {
-    if (event.isEscape()) {
+    if (event.isEscape() or isLeftClick(event, state.download_back_btn_rect)) {
         state.mode = .files;
+        state.download_focus = .path;
         state.clearDownloadContext();
         state.clearMessage();
+        return true;
+    }
+    if (isLeftClick(event, state.download_submit_btn_rect)) {
+        submitDownload(state);
+        return true;
+    }
+    if (isLeftClick(event, state.download_browse_btn_rect)) {
+        browseDownloadFile(state);
+        return true;
+    }
+    if (isTabPress(event) or isBackTabPress(event)) {
+        if (pickerAvailable(state)) {
+            state.download_focus = if (state.download_focus == .path) .browse else .path;
+        } else {
+            state.download_focus = .path;
+        }
+        return true;
+    }
+    if (state.download_focus == .browse) {
+        if (isEnterPress(event) or event.isChar(' ')) browseDownloadFile(state);
         return true;
     }
     const act = feedInput(state, &state.down_path_input, event);
@@ -2942,10 +3122,18 @@ fn cycleShareFocus(state: *State, forward: bool) void {
 }
 
 fn onShareEvent(state: *State, event: tui.Event) !bool {
-    if (event.isEscape()) {
+    if (event.isEscape() or isLeftClick(event, state.share_back_btn_rect)) {
         state.mode = .files;
         state.clearShareContext();
         state.clearMessage();
+        return true;
+    }
+    if (isLeftClick(event, state.share_submit_btn_rect)) {
+        submitShare(state);
+        return true;
+    }
+    if (isLeftClick(event, state.share_revoke_btn_rect)) {
+        revokeSelectedShare(state);
         return true;
     }
     // Mouse: access-mode and plaintext-confirmation buttons.
@@ -2982,24 +3170,7 @@ fn onShareEvent(state: *State, event: tui.Event) !bool {
         },
         .shares => {
             if (event.isChar('x')) {
-                const sel = state.share_list.selected orelse return true;
-                if (sel < state.share_entries.len and state.share_ctx_server != null) {
-                    const entry = state.share_entries[sel];
-                    const acct_copy = state.alloc.dupe(u8, entry.other) catch return true;
-                    const server_copy = state.alloc.dupe(u8, state.share_ctx_server.?) catch {
-                        state.alloc.free(acct_copy);
-                        return true;
-                    };
-                    startJob(state, .{
-                        .kind = .share_revoke,
-                        .share_account = acct_copy,
-                        .server_name = server_copy,
-                    }) catch |e| {
-                        state.alloc.free(acct_copy);
-                        state.alloc.free(server_copy);
-                        state.setMessage(true, "Could not revoke share: {s}", .{@errorName(e)});
-                    };
-                }
+                revokeSelectedShare(state);
                 return true;
             }
             _ = state.share_list.handleEvent(event, state.share_entries.len, @max(@as(u16, 1), state.share_list_visible_rows), state.share_list_inner, true);
@@ -3018,10 +3189,14 @@ fn onShareEvent(state: *State, event: tui.Event) !bool {
 }
 
 fn onDeleteAccountEvent(state: *State, event: tui.Event) !bool {
-    if (event.isEscape()) {
+    if (event.isEscape() or isLeftClick(event, state.delete_back_btn_rect)) {
         state.mode = .files;
         secureWipeInput(&state.del_otp_input);
         state.clearMessage();
+        return true;
+    }
+    if (isLeftClick(event, state.delete_submit_btn_rect)) {
+        submitDeleteAccount(state);
         return true;
     }
     if (isTabPress(event) or isBackTabPress(event)) {
@@ -3190,7 +3365,7 @@ fn renderLogin(state: *State, ui: *tui.Ui) !void {
     var hdr = layout[0];
     hdr.header(.{
         .title = "JCloud client",
-        .right = std.fmt.allocPrint(scratch, "{s}:{d} · TUI", .{ client.g_host, client.g_port }) catch "",
+        .right = std.fmt.allocPrint(scratch, "{s}:{d} · {s}", .{ client.g_host, client.g_port, if (build_options.gui) "GUI" else "TUI" }) catch "",
     }, hdr.area);
 
     var body = layout[1].margin(tui.Margin.uniform(1));
@@ -3200,7 +3375,7 @@ fn renderLogin(state: *State, ui: *tui.Ui) !void {
             if (s.needs_master) {
                 s.login_show_key_btn_rect = tui.Rect.zero;
                 s.login_wipe_key_btn_rect = tui.Rect.zero;
-                var parts = parent.rows(3, .{ .{ .length = 3 }, .{ .length = 3 }, .{ .length = 3 } }, .{ .spacing = .{ .space = 1 } });
+                var parts = parent.rows(4, .{ .{ .length = 3 }, .{ .length = 3 }, .{ .length = 3 }, .{ .length = 1 } }, .{ .spacing = .{ .space = 1 } });
                 try parts[0].textInput(.{
                     .label = "Username",
                     .placeholder = "your username",
@@ -3221,16 +3396,24 @@ fn renderLogin(state: *State, ui: *tui.Ui) !void {
                     .validation = if (s.message_error) .invalid else .none,
                     .error_message = if (s.login_focus == .master) errMessage(s) else null,
                 }, &s.master_input, parts[2].area);
+                const actions = parts[3].cols(3, .{ .{ .length = 18 }, .{ .length = 24 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+                s.login_submit_btn_rect = actions[0].area;
+                s.login_create_btn_rect = actions[1].area;
+                var login_ui = actions[0];
+                try login_ui.button(.{ .label = "Log in", .variant = .primary, .shortcut = "Enter", .compact = true }, login_ui.area);
+                var create_ui = actions[1];
+                try create_ui.button(.{ .label = "Create account", .variant = .secondary, .shortcut = "F2", .compact = true }, create_ui.area);
                 return;
             }
 
             const field_scratch = parent.scratchAllocator();
             const reveal_h: u16 = if (s.master_key_revealed != null) 5 else 3;
-            var parts = parent.rows(4, .{
+            var parts = parent.rows(5, .{
                 .{ .length = 3 },
                 .{ .length = 3 },
                 .{ .length = reveal_h },
                 .{ .length = 3 },
+                .{ .length = 1 },
             }, .{ .spacing = .{ .space = 1 } });
             try parts[0].textInput(.{
                 .label = "Username",
@@ -3273,6 +3456,14 @@ fn renderLogin(state: *State, ui: *tui.Ui) !void {
                 .variant = .danger,
                 .focused = !s.busy and s.login_focus == .wipe_key,
             }, wipe_ui.area);
+
+            const actions = parts[4].cols(3, .{ .{ .length = 18 }, .{ .length = 24 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+            s.login_submit_btn_rect = actions[0].area;
+            s.login_create_btn_rect = actions[1].area;
+            var login_ui = actions[0];
+            try login_ui.button(.{ .label = "Log in", .variant = .primary, .shortcut = "Enter", .compact = true }, login_ui.area);
+            var create_ui = actions[1];
+            try create_ui.button(.{ .label = "Create account", .variant = .secondary, .shortcut = "F2", .compact = true }, create_ui.area);
         }
     }.render;
 
@@ -3304,7 +3495,7 @@ fn renderLogin(state: *State, ui: *tui.Ui) !void {
         if (!state.needs_master and state.master_key_revealed != null) {
             try fields(state, &body);
         } else {
-            const fields_h: u16 = if (state.needs_master) 11 else 15;
+            const fields_h: u16 = if (state.needs_master) 13 else 17;
             var parts = body.rows(2, .{ .{ .length = fields_h }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
             try fields(state, &parts[0]);
             var help_ui = parts[1];
@@ -3318,7 +3509,7 @@ fn renderLogin(state: *State, ui: *tui.Ui) !void {
     }
 
     var ft = layout[2];
-    renderFooter(state, &ft, "LOGIN", "Tab next · Enter log in/select · F2 create account · Esc quit");
+    renderFooter(state, &ft, "LOGIN", "Tab next · Enter log in/select · F2 create account");
 }
 
 fn fileRows(scratch: std.mem.Allocator, state: *State) []const []const u8 {
@@ -3375,6 +3566,43 @@ fn renderFiles(state: *State, ui: *tui.Ui) !void {
     }, hdr.area);
 
     var body = layout[1].margin(tui.Margin.uniform(1));
+
+    const page = body.rows(2, .{ .{ .length = 3 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+    {
+        var toolbar = page[0];
+        var bar_rows = toolbar.rows(2, .{ .{ .length = 1 }, .{ .length = 1 } }, .{ .spacing = .{ .space = 1 } });
+        {
+            const row1 = bar_rows[0].cols(4, .{ .{ .fill = 1 }, .{ .fill = 1 }, .{ .fill = 1 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+            state.files_refresh_btn_rect = row1[0].area;
+            state.files_upload_btn_rect = row1[1].area;
+            state.files_download_btn_rect = row1[2].area;
+            state.files_share_btn_rect = row1[3].area;
+            var refresh_ui = row1[0];
+            try refresh_ui.button(.{ .label = "Refresh", .variant = .secondary, .shortcut = "r", .compact = true }, refresh_ui.area);
+            var upload_ui = row1[1];
+            try upload_ui.button(.{ .label = "Upload", .variant = .primary, .shortcut = "u", .compact = true }, upload_ui.area);
+            var download_ui = row1[2];
+            try download_ui.button(.{ .label = "Download", .variant = .secondary, .shortcut = "d", .compact = true }, download_ui.area);
+            var share_ui = row1[3];
+            try share_ui.button(.{ .label = "Share", .variant = .secondary, .shortcut = "s", .compact = true }, share_ui.area);
+        }
+        {
+            const row2 = bar_rows[1].cols(4, .{ .{ .fill = 1 }, .{ .fill = 1 }, .{ .fill = 1 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+            state.files_delete_btn_rect = row2[0].area;
+            state.files_delete_account_btn_rect = row2[1].area;
+            state.files_logout_btn_rect = row2[2].area;
+            state.files_quit_btn_rect = row2[3].area;
+            var delete_ui = row2[0];
+            try delete_ui.button(.{ .label = "Delete", .variant = .danger, .shortcut = "x", .compact = true }, delete_ui.area);
+            var delete_acct_ui = row2[1];
+            try delete_acct_ui.button(.{ .label = "Delete account", .variant = .danger, .shortcut = "D", .compact = true }, delete_acct_ui.area);
+            var logout_ui = row2[2];
+            try logout_ui.button(.{ .label = "Log out", .variant = .secondary, .shortcut = "l", .compact = true }, logout_ui.area);
+            var quit_ui = row2[3];
+            try quit_ui.button(.{ .label = "Quit", .variant = .secondary, .shortcut = "q", .compact = true }, quit_ui.area);
+        }
+    }
+    var content = page[1];
 
     const renderAccount = struct {
         fn f(s: *State, parent: *tui.Ui) !void {
@@ -3474,12 +3702,12 @@ fn renderFiles(state: *State, ui: *tui.Ui) !void {
         }
     }.f;
 
-    if (body.isCompact(100)) {
-        var parts = body.rows(2, .{ .{ .fill = 1 }, .{ .length = 8 } }, .{ .spacing = .{ .space = 1 } });
+    if (content.isCompact(100)) {
+        var parts = content.rows(2, .{ .{ .fill = 1 }, .{ .length = 8 } }, .{ .spacing = .{ .space = 1 } });
         try renderListPane(state, &parts[0]);
         try renderAccount(state, &parts[1]);
     } else {
-        var cols = body.cols(2, .{ .{ .fill = 1 }, .{ .length = 38 } }, .{ .spacing = .{ .space = 1 } });
+        var cols = content.cols(2, .{ .{ .fill = 1 }, .{ .length = 38 } }, .{ .spacing = .{ .space = 1 } });
         try renderListPane(state, &cols[0]);
         try renderAccount(state, &cols[1]);
     }
@@ -3488,25 +3716,9 @@ fn renderFiles(state: *State, ui: *tui.Ui) !void {
     renderFooter(state, &ft, "FILES", "↑↓ browse · u Upload · d Download · s Share · x Delete · D Delete account · r Refresh · l Logout");
 }
 
-fn browserRows(scratch: std.mem.Allocator, state: *State) []const []const u8 {
-    var rows = std.ArrayList([]const u8).empty;
-    if (std.fs.path.dirname(state.browser_dir) != null) {
-        rows.append(scratch, "../") catch {};
-    }
-    for (state.browser_entries) |e| {
-        const clean = client.sanitize(scratch, e.name) catch e.name;
-        const row = if (e.is_dir)
-            std.fmt.allocPrint(scratch, "{s}/", .{clean}) catch clean
-        else
-            scratch.dupe(u8, clean) catch clean;
-        rows.append(scratch, row) catch continue;
-    }
-    return rows.toOwnedSlice(scratch) catch &.{};
-}
-
 fn renderUpload(state: *State, ui: *tui.Ui) !void {
     ui.fillThemeSurface();
-    const scratch = ui.scratchAllocator();
+    const picker = pickerAvailable(state);
     const layout = ui.rows(3, .{ .{ .length = 1 }, .{ .fill = 1 }, .{ .length = 1 } }, .{});
     var hdr = layout[0];
     hdr.header(.{
@@ -3515,7 +3727,7 @@ fn renderUpload(state: *State, ui: *tui.Ui) !void {
     }, hdr.area);
 
     var body = layout[1].margin(tui.Margin.uniform(1));
-    var parts = body.rows(3, .{ .{ .length = 3 }, .{ .length = 3 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+    var parts = body.rows(4, .{ .{ .length = 3 }, .{ .length = 3 }, .{ .fill = 1 }, .{ .length = 1 } }, .{ .spacing = .{ .space = 1 } });
 
     try parts[0].textInput(.{
         .label = "Local file (absolute path, ~ works)",
@@ -3530,29 +3742,51 @@ fn renderUpload(state: *State, ui: *tui.Ui) !void {
         .focused = !state.busy and state.upload_focus == .remote_name,
     }, &state.up_name_input, parts[1].area);
 
-    const browser_title = std.fmt.allocPrint(scratch, "Browse: {s}", .{state.browser_dir}) catch "Browse";
-    if (state.browser_entries.len == 0 and std.fs.path.dirname(state.browser_dir) == null) {
-        var p = parts[2];
-        try p.paragraph(.{
-            .raw = "This folder is empty (or cannot be opened). Type a path above instead.",
-            .block = .{ .title = browser_title, .border_type = .plain },
-        }, p.area);
+    if (picker) {
+        var info_ui = parts[2];
+        try info_ui.paragraph(.{
+            .raw = "Use Browse... to choose a file with your operating system's file browser. You can also type or edit the absolute path above.",
+            .wrap = .word,
+            .block = .{ .title = "System file browser", .border_type = .plain },
+        }, info_ui.area);
     } else {
-        var blk = tui.Block{ .title = browser_title, .focused = state.upload_focus == .browser, .padding = tui.Padding.symmetric(1, 0) };
-        state.browser_inner = blk.inner(parts[2].area);
-        state.browser_visible_rows = state.browser_inner.height;
-        try parts[2].list(.{
-            .raw_items = browserRows(scratch, state),
-            .block = blk,
-            .highlight_symbol = "> ",
-        }, &state.browser_list, parts[2].area);
+        var info_ui = parts[2];
+        try info_ui.paragraph(.{
+            .raw = "No system file browser was found on this system. Type the absolute path to the file above (a leading ~ expands to your home directory), optionally enter a server name, then press Enter or Upload.",
+            .wrap = .word,
+            .block = .{ .title = "Absolute path", .border_type = .plain },
+        }, info_ui.area);
     }
+
+    const actions = parts[3].cols(4, .{ .{ .length = 18 }, .{ .length = 16 }, .{ .length = 16 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+    state.upload_submit_btn_rect = actions[0].area;
+    state.upload_browse_btn_rect = if (picker) actions[1].area else tui.Rect.zero;
+    state.upload_back_btn_rect = actions[2].area;
+    var upload_btn = actions[0];
+    try upload_btn.button(.{ .label = "Upload", .variant = .primary, .shortcut = "Enter", .compact = true }, upload_btn.area);
+    if (picker) {
+        var browse_btn = actions[1];
+        try browse_btn.button(.{
+            .label = "Browse...",
+            .variant = .secondary,
+            .focused = !state.busy and state.upload_focus == .browse,
+            .compact = true,
+        }, browse_btn.area);
+    }
+    var back_btn = actions[2];
+    try back_btn.button(.{ .label = "Back", .variant = .secondary, .shortcut = "Esc", .compact = true }, back_btn.area);
 
     var ft = layout[2];
     const right: []const u8 = switch (state.upload_focus) {
-        .path => "Type a path (~ ok) · Tab name · Tab browse · Enter upload",
-        .remote_name => "Optional server name · Enter upload · Esc back",
-        .browser => "↑↓ browse · Enter open/pick · Tab top field",
+        .path => if (picker)
+            "Type a path (~ ok) · Tab name · Tab Browse... · Enter upload"
+        else
+            "Type an absolute path (~ ok) · Tab name · Enter upload",
+        .remote_name => if (picker)
+            "Optional server name · Tab Browse... · Enter upload · Esc back"
+        else
+            "Optional server name · Enter upload · Esc back",
+        .browse => "Enter/Space opens system file browser · Tab top field",
     };
     renderFooter(state, &ft, "UPLOAD", right);
 }
@@ -3560,6 +3794,7 @@ fn renderUpload(state: *State, ui: *tui.Ui) !void {
 fn renderDownload(state: *State, ui: *tui.Ui) !void {
     ui.fillThemeSurface();
     const scratch = ui.scratchAllocator();
+    const picker = pickerAvailable(state);
     const layout = ui.rows(3, .{ .{ .length = 1 }, .{ .fill = 1 }, .{ .length = 1 } }, .{});
     var hdr = layout[0];
     hdr.header(.{
@@ -3569,7 +3804,7 @@ fn renderDownload(state: *State, ui: *tui.Ui) !void {
     }, hdr.area);
 
     var body = layout[1].margin(tui.Margin.uniform(1));
-    var parts = body.rows(3, .{ .{ .length = 5 }, .{ .length = 3 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+    var parts = body.rows(4, .{ .{ .length = 5 }, .{ .length = 3 }, .{ .length = 1 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
 
     const size_s = if (state.dl_size) |sz| bytesString(scratch, sz) catch "?" else "?";
     const info = std.fmt.allocPrint(scratch, "File: {s}\nSize: {s}\nEncrypted on the server; decrypted locally with your master key.", .{
@@ -3581,20 +3816,48 @@ fn renderDownload(state: *State, ui: *tui.Ui) !void {
     try parts[1].textInput(.{
         .label = "Save to (absolute path, ~ works; folder is created if needed)",
         .placeholder = "~/Downloads/file",
-        .focused = !state.busy,
+        .focused = !state.busy and state.download_focus == .path,
         .validation = if (state.message_error) .invalid else .none,
         .error_message = errMessage(state),
     }, &state.down_path_input, parts[1].area);
 
-    var help_ui = parts[2];
+    const actions = parts[2].cols(4, .{ .{ .length = 20 }, .{ .length = 16 }, .{ .length = 16 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+    state.download_submit_btn_rect = actions[0].area;
+    state.download_browse_btn_rect = if (picker) actions[1].area else tui.Rect.zero;
+    state.download_back_btn_rect = actions[2].area;
+    var submit_btn = actions[0];
+    try submit_btn.button(.{ .label = "Download", .variant = .primary, .shortcut = "Enter", .compact = true }, submit_btn.area);
+    if (picker) {
+        var browse_btn = actions[1];
+        try browse_btn.button(.{
+            .label = "Browse...",
+            .variant = .secondary,
+            .focused = !state.busy and state.download_focus == .browse,
+            .compact = true,
+        }, browse_btn.area);
+    }
+    var back_btn = actions[2];
+    try back_btn.button(.{ .label = "Back", .variant = .secondary, .shortcut = "Esc", .compact = true }, back_btn.area);
+
+    var help_ui = parts[3];
+    const help_text: []const u8 = if (picker)
+        "Browse... opens your operating system's save dialog (you can also edit the absolute path above).\n\nThe file is written to a temporary name first and only moved into place after its encryption tag verifies, so a failed download never leaves a corrupt file behind."
+    else
+        "No system file browser was found on this system; type the absolute destination path above (a leading ~ expands to your home directory).\n\nThe file is written to a temporary name first and only moved into place after its encryption tag verifies, so a failed download never leaves a corrupt file behind.";
     try help_ui.paragraph(.{
-        .raw = "The file is written to a temporary name first and only moved into place after its encryption tag verifies, so a failed download never leaves a corrupt file behind.",
+        .raw = help_text,
         .wrap = .word,
         .block = .{ .title = "Help", .border_type = .plain },
     }, help_ui.area);
 
     var ft = layout[2];
-    renderFooter(state, &ft, "DOWNLOAD", "Enter Download · Esc back");
+    const right: []const u8 = if (!picker)
+        "Enter Download · Esc back"
+    else if (state.download_focus == .browse)
+        "Enter/Space opens system file browser · Tab path"
+    else
+        "Enter Download · Tab Browse... · Esc back";
+    renderFooter(state, &ft, "DOWNLOAD", right);
 }
 
 fn renderCreate(state: *State, ui: *tui.Ui) !void {
@@ -3609,8 +3872,25 @@ fn renderCreate(state: *State, ui: *tui.Ui) !void {
 
     var body = layout[1].margin(tui.Margin.uniform(1));
 
+    const renderActions = struct {
+        fn f(s: *State, parent: *tui.Ui) !void {
+            const primary_label: []const u8 = switch (s.create_phase) {
+                .username => "Continue",
+                .code => "Verify code",
+                .done => "Continue to files",
+            };
+            const actions = parent.cols(3, .{ .{ .length = 31 }, .{ .length = 26 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+            s.create_primary_btn_rect = actions[0].area;
+            s.create_secondary_btn_rect = actions[1].area;
+            var primary = actions[0];
+            try primary.button(.{ .label = primary_label, .variant = .primary, .shortcut = "Enter", .compact = true }, primary.area);
+            var secondary = actions[1];
+            try secondary.button(.{ .label = "Back to log in", .variant = .secondary, .shortcut = "Esc", .compact = true }, secondary.area);
+        }
+    }.f;
+
     if (state.create_phase == .username) {
-        var parts = body.rows(2, .{ .{ .length = 3 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+        var parts = body.rows(3, .{ .{ .length = 3 }, .{ .length = 1 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
         try parts[0].textInput(.{
             .label = "Username (1-64 chars: letters, digits, '_' or '-')",
             .placeholder = "choose a username",
@@ -3618,7 +3898,8 @@ fn renderCreate(state: *State, ui: *tui.Ui) !void {
             .validation = if (state.message_error) .invalid else .none,
             .error_message = errMessage(state),
         }, &state.create_user_input, parts[0].area);
-        var help_ui = parts[1];
+        try renderActions(state, &parts[1]);
+        var help_ui = parts[2];
         try help_ui.paragraph(.{
             .raw = "No password — jcloud logs in with one-time codes only.\n\n" ++
                 "Press Enter and your username is checked first — if it is taken, signup stops there. Otherwise the server issues you a fresh OTP secret (shown once, to save in your authenticator app) and remembers it on this connection: scan the QR code unhurried, then submit the code — the account is only created if that code verifies. This device also generates your 256-bit master key; it is shown once after signup succeeds, and kept encrypted on this device. The master key is never sent to the server.\n\n" ++
@@ -3627,7 +3908,7 @@ fn renderCreate(state: *State, ui: *tui.Ui) !void {
             .block = .{ .title = "How signup works", .border_type = .rounded },
         }, help_ui.area);
     } else {
-        var parts = body.rows(2, .{ .{ .fill = 1 }, .{ .length = 3 } }, .{ .spacing = .{ .space = 1 } });
+        var parts = body.rows(3, .{ .{ .fill = 1 }, .{ .length = 3 }, .{ .length = 1 } }, .{ .spacing = .{ .space = 1 } });
         var notice_ui = parts[0];
         const notice_text = state.notice orelse "";
         const notice_title: []const u8 = if (state.create_phase == .done) "Write down your master key" else "Save your OTP secret";
@@ -3671,6 +3952,7 @@ fn renderCreate(state: *State, ui: *tui.Ui) !void {
                 .block = .{ .title = "Done", .border_type = .plain },
             }, done_ui.area);
         }
+        try renderActions(state, &parts[2]);
     }
     _ = scratch;
     var ft = layout[2];
@@ -3694,7 +3976,7 @@ fn renderDeleteAccount(state: *State, ui: *tui.Ui) !void {
     }, hdr.area);
 
     var body = layout[1].margin(tui.Margin.uniform(1));
-    var parts = body.rows(4, .{ .{ .length = 4 }, .{ .length = 3 }, .{ .length = 3 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+    var parts = body.rows(5, .{ .{ .length = 4 }, .{ .length = 3 }, .{ .length = 3 }, .{ .length = 1 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
 
     var warn_ui = parts[0];
     const warn_text = std.fmt.allocPrint(scratch, "This permanently deletes account '{s}' and ALL its files. There is no undo. Type your exact username and enter a current OTP code to confirm.", .{client.currentUsername()}) catch "This permanently deletes your account and all its files.";
@@ -3719,7 +4001,15 @@ fn renderDeleteAccount(state: *State, ui: *tui.Ui) !void {
         .error_message = if (state.delete_focus == .otp) errMessage(state) else null,
     }, &state.del_otp_input, parts[2].area);
 
-    var help_ui = parts[3];
+    const actions = parts[3].cols(3, .{ .{ .length = 28 }, .{ .length = 16 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+    state.delete_submit_btn_rect = actions[0].area;
+    state.delete_back_btn_rect = actions[1].area;
+    var delete_btn = actions[0];
+    try delete_btn.button(.{ .label = "Delete account", .variant = .danger, .shortcut = "Enter", .compact = true }, delete_btn.area);
+    var back_btn = actions[1];
+    try back_btn.button(.{ .label = "Back", .variant = .secondary, .shortcut = "Esc", .compact = true }, back_btn.area);
+
+    var help_ui = parts[4];
     try help_ui.paragraph(.{
         .raw = "Nothing is sent until the username you typed matches your logged-in username exactly. The OTP code itself is verified by the server — a wrong code deletes nothing. On success the account and all its files are gone and you return to the login screen.",
         .wrap = .word,
@@ -3758,13 +4048,14 @@ fn renderShare(state: *State, ui: *tui.Ui) !void {
     }, hdr.area);
 
     var body = layout[1].margin(tui.Margin.uniform(1));
-    var parts = body.rows(6, .{
+    var parts = body.rows(7, .{
         .{ .length = 8 },
         .{ .length = 3 },
         .{ .length = 1 },
         .{ .length = 3 },
         .{ .length = 1 },
         .{ .fill = 1 },
+        .{ .length = 1 },
     }, .{ .spacing = .{ .space = 1 } });
 
     const plain_clean = client.sanitize(scratch, state.share_ctx_plain orelse "") catch "";
@@ -3838,6 +4129,24 @@ fn renderShare(state: *State, ui: *tui.Ui) !void {
         }, &state.share_list, parts[5].area);
     }
 
+    const actions = parts[6].cols(4, .{ .{ .length = 18 }, .{ .length = 24 }, .{ .length = 16 }, .{ .fill = 1 } }, .{ .spacing = .{ .space = 1 } });
+    state.share_submit_btn_rect = actions[0].area;
+    state.share_revoke_btn_rect = actions[1].area;
+    state.share_back_btn_rect = actions[2].area;
+    var share_btn = actions[0];
+    try share_btn.button(.{ .label = "Share", .variant = .primary, .shortcut = "Enter", .compact = true }, share_btn.area);
+    var revoke_btn = actions[1];
+    const can_revoke = state.share_entries.len > 0 and state.share_list.selected != null;
+    try revoke_btn.button(.{
+        .label = "Revoke selected",
+        .variant = .danger,
+        .shortcut = "x",
+        .compact = true,
+        .disabled = !can_revoke,
+    }, revoke_btn.area);
+    var back_btn = actions[2];
+    try back_btn.button(.{ .label = "Back", .variant = .secondary, .shortcut = "Esc", .compact = true }, back_btn.area);
+
     var ft = layout[2];
     const right: []const u8 = switch (state.share_focus) {
         .write_bool => "Space/Enter toggle · Tab next · Esc back",
@@ -3848,6 +4157,38 @@ fn renderShare(state: *State, ui: *tui.Ui) !void {
 }
 
 fn render(state: *State, ui: *tui.Ui) !void {
+    // Hit rects are recomputed every frame; clear them first so a button
+    // that disappears with its screen or phase cannot keep a stale hitbox.
+    state.login_show_key_btn_rect = tui.Rect.zero;
+    state.login_wipe_key_btn_rect = tui.Rect.zero;
+    state.login_submit_btn_rect = tui.Rect.zero;
+    state.login_create_btn_rect = tui.Rect.zero;
+    state.create_primary_btn_rect = tui.Rect.zero;
+    state.create_secondary_btn_rect = tui.Rect.zero;
+    state.upload_submit_btn_rect = tui.Rect.zero;
+    state.upload_browse_btn_rect = tui.Rect.zero;
+    state.upload_back_btn_rect = tui.Rect.zero;
+    state.download_submit_btn_rect = tui.Rect.zero;
+    state.download_browse_btn_rect = tui.Rect.zero;
+    state.download_back_btn_rect = tui.Rect.zero;
+    state.delete_submit_btn_rect = tui.Rect.zero;
+    state.delete_back_btn_rect = tui.Rect.zero;
+    state.share_submit_btn_rect = tui.Rect.zero;
+    state.share_revoke_btn_rect = tui.Rect.zero;
+    state.share_back_btn_rect = tui.Rect.zero;
+    state.files_refresh_btn_rect = tui.Rect.zero;
+    state.files_upload_btn_rect = tui.Rect.zero;
+    state.files_download_btn_rect = tui.Rect.zero;
+    state.files_share_btn_rect = tui.Rect.zero;
+    state.files_delete_btn_rect = tui.Rect.zero;
+    state.files_delete_account_btn_rect = tui.Rect.zero;
+    state.files_logout_btn_rect = tui.Rect.zero;
+    state.files_quit_btn_rect = tui.Rect.zero;
+    state.share_btn_rect = tui.Rect.zero;
+    state.share_access_btn_rect = tui.Rect.zero;
+    state.share_confirm_btn_rect = tui.Rect.zero;
+    state.update_btn_rect = tui.Rect.zero;
+    state.update_skip_btn_rect = tui.Rect.zero;
     switch (state.mode) {
         .update => try renderUpdate(state, ui),
         .login => try renderLogin(state, ui),
@@ -3876,6 +4217,7 @@ pub fn run(init: std.process.Init, headless: bool) !void {
     var state = State{
         .alloc = alloc,
         .io = io,
+        .env = init.environ_map,
         .user_input = tui.TextInputState.init(alloc),
         .otp_input = tui.TextInputState.init(alloc),
         .master_input = tui.TextInputState.init(alloc),
@@ -4019,20 +4361,6 @@ test "expandHomeWith: ~ expansion" {
     try std.testing.expectEqualStrings("~/Downloads/x.bin", e);
 }
 
-test "browserLessThan: directories first, then name" {
-    var entries = [_]BrowserEntry{
-        .{ .name = "b.txt", .is_dir = false },
-        .{ .name = "zed", .is_dir = true },
-        .{ .name = "a.txt", .is_dir = false },
-        .{ .name = "alpha", .is_dir = true },
-    };
-    std.mem.sort(BrowserEntry, &entries, {}, browserLessThan);
-    try std.testing.expectEqualStrings("alpha", entries[0].name);
-    try std.testing.expectEqualStrings("zed", entries[1].name);
-    try std.testing.expectEqualStrings("a.txt", entries[2].name);
-    try std.testing.expectEqualStrings("b.txt", entries[3].name);
-}
-
 test "qrDisplayWidth: counts cells, not bytes" {
     // █ is 3 bytes in UTF-8 but one terminal cell wide.
     try std.testing.expectEqual(@as(u16, 4), qrDisplayWidth("████\n█▄▄█\n████"));
@@ -4144,4 +4472,169 @@ test "login screen offers show and wipe master key buttons" {
     try std.testing.expect(std.mem.indexOf(u8, snap_revealed, "Hide master key") != null);
     try std.testing.expect(std.mem.indexOf(u8, snap_revealed, fake_key) != null);
     try std.testing.expect(std.mem.indexOf(u8, snap_revealed, "keep secret") != null);
+}
+
+test "action buttons render on every screen and back/create buttons work" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var state = State{
+        .alloc = alloc,
+        .io = io,
+        .user_input = tui.TextInputState.init(alloc),
+        .otp_input = tui.TextInputState.init(alloc),
+        .master_input = tui.TextInputState.init(alloc),
+        .create_user_input = tui.TextInputState.init(alloc),
+        .create_code_input = tui.TextInputState.init(alloc),
+        .up_path_input = tui.TextInputState.init(alloc),
+        .up_name_input = tui.TextInputState.init(alloc),
+        .down_path_input = tui.TextInputState.init(alloc),
+        .del_user_input = tui.TextInputState.init(alloc),
+        .del_otp_input = tui.TextInputState.init(alloc),
+        .share_acct_input = tui.TextInputState.init(alloc),
+        .share_expiry_input = tui.TextInputState.init(alloc),
+    };
+    defer state.deinit();
+
+    var app = try tui.init(alloc, .{
+        .app = .{ .name = "jcloud client", .version = client.VERSION },
+        .io = io,
+        .backend = .{ .memory = .{ .width = 110, .height = 38 } },
+    });
+    defer app.deinit();
+
+    const clickAt = struct {
+        fn ev(rect: tui.Rect) tui.Event {
+            return .{ .mouse = .{
+                .kind = .down,
+                .button = .left,
+                .x = rect.x + rect.width / 2,
+                .y = rect.y + rect.height / 2,
+            } };
+        }
+    }.ev;
+
+    // Login screen: Log in / Create account, and clicking Create account
+    // enters the signup screen just like F2.
+    state.mode = .login;
+    state.needs_master = false;
+    try app.draw(&state, render);
+    const snap_login = try app.snapshot();
+    try std.testing.expect(std.mem.indexOf(u8, snap_login, "Log in (Enter)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_login, "Create account (F2)") != null);
+    try std.testing.expect(state.login_submit_btn_rect.width > 0);
+    _ = try onLoginEvent(&state, clickAt(state.login_create_btn_rect), &app);
+    try std.testing.expectEqual(Mode.create, state.mode);
+
+    // Create screen phases.
+    state.create_phase = .username;
+    try app.draw(&state, render);
+    try std.testing.expect(std.mem.indexOf(u8, try app.snapshot(), "Continue (Enter)") != null);
+    try std.testing.expect(state.create_secondary_btn_rect.width > 0);
+    state.create_phase = .code;
+    try app.draw(&state, render);
+    try std.testing.expect(std.mem.indexOf(u8, try app.snapshot(), "Verify code (Enter)") != null);
+    state.create_phase = .done;
+    try app.draw(&state, render);
+    try std.testing.expect(std.mem.indexOf(u8, try app.snapshot(), "Continue to files (Enter)") != null);
+
+    // Upload screen and its Back button (no OS picker in the test
+    // environment, so the absolute-path fallback is shown).
+    state.mode = .upload;
+    state.upload_focus = .path;
+    state.picker_detected = true;
+    state.picker_backend = .none;
+    try app.draw(&state, render);
+    const snap_upload = try app.snapshot();
+    try std.testing.expect(std.mem.indexOf(u8, snap_upload, "Upload (Enter)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_upload, "No system file browser") != null);
+    try std.testing.expect(state.upload_browse_btn_rect.width == 0);
+    try std.testing.expect(state.upload_back_btn_rect.width > 0);
+    // Tab skips Browse... and cycles the two text fields when there is no
+    // OS file browser.
+    _ = try onUploadEvent(&state, .{ .key = .{ .code = .tab } });
+    try std.testing.expectEqual(UploadFocus.remote_name, state.upload_focus);
+    _ = try onUploadEvent(&state, .{ .key = .{ .code = .tab } });
+    try std.testing.expectEqual(UploadFocus.path, state.upload_focus);
+    _ = try onUploadEvent(&state, clickAt(state.upload_back_btn_rect));
+    try std.testing.expectEqual(Mode.files, state.mode);
+
+    // Download screen and its Back button.
+    state.mode = .download;
+    state.download_focus = .path;
+    try app.draw(&state, render);
+    const snap_download = try app.snapshot();
+    try std.testing.expect(std.mem.indexOf(u8, snap_download, "Download (Enter)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_download, "No system file browser") != null);
+    try std.testing.expect(state.download_browse_btn_rect.width == 0);
+    try std.testing.expect(state.download_back_btn_rect.width > 0);
+    // With no picker, Tab stays on the absolute-path field.
+    state.download_focus = .browse;
+    _ = try onDownloadEvent(&state, .{ .key = .{ .code = .tab } });
+    try std.testing.expectEqual(DownloadFocus.path, state.download_focus);
+    _ = try onDownloadEvent(&state, clickAt(state.download_back_btn_rect));
+    try std.testing.expectEqual(Mode.files, state.mode);
+
+    // With an OS picker available, both screens expose a Browse... button
+    // and Tab can focus it.
+    state.picker_backend = .zenity;
+    state.mode = .upload;
+    state.upload_focus = .path;
+    try app.draw(&state, render);
+    const snap_upload_picker = try app.snapshot();
+    try std.testing.expect(std.mem.indexOf(u8, snap_upload_picker, "Browse...") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_upload_picker, "System file browser") != null);
+    try std.testing.expect(state.upload_browse_btn_rect.width > 0);
+    _ = try onUploadEvent(&state, .{ .key = .{ .code = .tab } });
+    try std.testing.expectEqual(UploadFocus.remote_name, state.upload_focus);
+    _ = try onUploadEvent(&state, .{ .key = .{ .code = .tab } });
+    try std.testing.expectEqual(UploadFocus.browse, state.upload_focus);
+    _ = try onUploadEvent(&state, .{ .key = .{ .code = .tab } });
+    try std.testing.expectEqual(UploadFocus.path, state.upload_focus);
+
+    state.mode = .download;
+    state.download_focus = .path;
+    try app.draw(&state, render);
+    const snap_download_picker = try app.snapshot();
+    try std.testing.expect(std.mem.indexOf(u8, snap_download_picker, "Browse...") != null);
+    try std.testing.expect(state.download_browse_btn_rect.width > 0);
+    _ = try onDownloadEvent(&state, .{ .key = .{ .code = .tab } });
+    try std.testing.expectEqual(DownloadFocus.browse, state.download_focus);
+    _ = try onDownloadEvent(&state, .{ .key = .{ .code = .tab } });
+    try std.testing.expectEqual(DownloadFocus.path, state.download_focus);
+
+    // Delete-account screen and its Back button.
+    state.mode = .delete_account;
+    try app.draw(&state, render);
+    const snap_delete = try app.snapshot();
+    try std.testing.expect(std.mem.indexOf(u8, snap_delete, "Delete account (Enter)") != null);
+    try std.testing.expect(state.delete_back_btn_rect.width > 0);
+    _ = try onDeleteAccountEvent(&state, clickAt(state.delete_back_btn_rect));
+    try std.testing.expectEqual(Mode.files, state.mode);
+
+    // Share screen and its Back button.
+    state.mode = .share;
+    try app.draw(&state, render);
+    const snap_share = try app.snapshot();
+    try std.testing.expect(std.mem.indexOf(u8, snap_share, "Share (Enter)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_share, "Revoke selected (x)") != null);
+    try std.testing.expect(state.share_back_btn_rect.width > 0);
+    _ = try onShareEvent(&state, clickAt(state.share_back_btn_rect));
+    try std.testing.expectEqual(Mode.files, state.mode);
+
+    // Files toolbar buttons.
+    state.mode = .files;
+    try app.draw(&state, render);
+    const snap_files = try app.snapshot();
+    try std.testing.expect(std.mem.indexOf(u8, snap_files, "Refresh (r)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_files, "Upload (u)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_files, "Download (d)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_files, "Share (s)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_files, "Delete (x)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_files, "Delete account (D)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_files, "Log out (l)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap_files, "Quit (q)") != null);
+    // Download with no selection reports the same message as the 'd' key.
+    _ = try onFilesEvent(&state, clickAt(state.files_download_btn_rect), &app);
+    try std.testing.expect(state.message != null);
+    try std.testing.expect(std.mem.indexOf(u8, state.message.?, "No file selected") != null);
 }

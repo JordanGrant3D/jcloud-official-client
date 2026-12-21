@@ -6,6 +6,11 @@ client/client
 libs/*/.zig-cache
 libs/*/zig-out
 
+# Ultralight SDK runtime (proprietary binaries; download from ultralig.ht)
+libs/ultralight-sdk/*/lib/
+libs/ultralight-sdk/*/bin/
+libs/ultralight-sdk/*/resources/
+
 # local/editor state
 .venv/
 venv/

@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const client_tui = @import("client_tui.zig");
+const build_options = @import("build_options");
 const jn = @import("jnet");
 const jqueue = @import("jqueue");
 const jvalidate = @import("jvalidate");
@@ -2194,7 +2195,7 @@ fn runMain(init: std.process.Init) !void {
         _ = applyPublishedServerHost(io, allocator);
     }
 
-    if (!opts.headless) {
+    if (!opts.headless and !build_options.gui) {
         const tty_in = Io.File.stdin().isTty(io) catch false;
         const tty_out = Io.File.stdout().isTty(io) catch false;
         if (!tty_in or !tty_out) {
