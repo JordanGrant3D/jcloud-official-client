@@ -164,7 +164,8 @@ fn linkUltralight(
     }
 
     // The engine libraries are installed next to the executable.
-    exe.root_module.addRPathSpecial("$ORIGIN");
+    // ELF resolves "$ORIGIN", Mach-O needs "@loader_path" for the same.
+    exe.root_module.addRPathSpecial(if (os == .macos) "@loader_path" else "$ORIGIN");
 
     const suffix = switch (os) {
         .macos => ".dylib",
@@ -202,10 +203,13 @@ pub fn build(b: *std.Build) void {
     // build; other targets get the terminal client. The ABI must match
     // too: the SDK and X11 libraries are glibc-only, so a musl target
     // (e.g. -Dtarget=x86_64-linux-musl on a glibc host) cannot link them.
+    // `-Dgui=true|false` overrides this (the release pipeline
+    // cross-compiles the GUI for Windows and macOS too).
     const host = b.graph.host;
-    const can_gui = target.result.os.tag == host.result.os.tag and
+    const native_gui = target.result.os.tag == host.result.os.tag and
         target.result.cpu.arch == host.result.cpu.arch and
         target.result.abi == host.result.abi;
+    const can_gui = b.option(bool, "gui", "Build the Ultralight HTML GUI (default: only when the target matches the host)") orelse native_gui;
 
     // ---------------------------------------------------------
     // Normal build (current host / selected target)
