@@ -204,6 +204,94 @@ pub const AUTH_FEATURE_PLAINTEXT_SHARING: u32 = 1 << 1;
 /// Everything a current server advertises.
 pub const AUTH_FEATURES_SUPPORTED: u32 = AUTH_FEATURE_SHARING | AUTH_FEATURE_PLAINTEXT_SHARING;
 
+/// Public server-side file identifier: 256 random bits rendered as a
+/// fixed-length 64 lowercase hex character string. The server stores a
+/// global mapping from this id to the client-encrypted real file name,
+/// so the id is stable and unique regardless of which account asks.
+pub const SERVER_NAME_BYTES: usize = 32;
+pub const SERVER_NAME_HEX_LEN: usize = SERVER_NAME_BYTES * 2;
+
+/// Fixed prefix of an upload request header (`send_data`, `send_plain`,
+/// `send_encrypted`):
+///   LE64 blob_size | LE32 packet_size | LE16 server_name_len | LE16 encrypted_name_len
+/// followed by `server_name || encrypted_name`.
+///
+/// `server_name` is the fixed 64-hex random file id. `encrypted_name`
+/// is the encrypt-with-master-key name stored in the server's global
+/// id->name map; it may be empty for replace uploads (`send_plain` /
+/// `send_encrypted`), meaning "keep the encrypted name already in the
+/// DB for this id" (needed for plaintext conversions, re-encryption and
+/// write-grantee updates).
+pub const UPLOAD_HEADER_LEN: usize = 8 + 4 + 2 + 2;
+
+pub const UploadHeader = struct {
+    blob_size: u64,
+    packet_size: u32,
+    server_name: []const u8,
+    encrypted_name: []const u8,
+};
+
+/// Encode an upload header. Caller owns the result.
+pub fn encodeUploadHeader(
+    allocator: std.mem.Allocator,
+    blob_size: u64,
+    packet_size: u32,
+    server_name: []const u8,
+    encrypted_name: []const u8,
+) ![]u8 {
+    if (server_name.len > std.math.maxInt(u16)) return error.TextTooLong;
+    if (encrypted_name.len > std.math.maxInt(u16)) return error.TextTooLong;
+    const out = try allocator.alloc(u8, UPLOAD_HEADER_LEN + server_name.len + encrypted_name.len);
+    errdefer allocator.free(out);
+    std.mem.writeInt(u64, out[0..8], blob_size, .little);
+    std.mem.writeInt(u32, out[8..12], packet_size, .little);
+    std.mem.writeInt(u16, out[12..14], @intCast(server_name.len), .little);
+    std.mem.writeInt(u16, out[14..16], @intCast(encrypted_name.len), .little);
+    @memcpy(out[UPLOAD_HEADER_LEN..][0..server_name.len], server_name);
+    @memcpy(out[UPLOAD_HEADER_LEN + server_name.len ..], encrypted_name);
+    return out;
+}
+
+/// Decode an upload header. The returned slices borrow from `data`.
+pub fn decodeUploadHeader(data: []const u8) !UploadHeader {
+    if (data.len < UPLOAD_HEADER_LEN) return error.InvalidUploadHeader;
+    const blob_size = std.mem.readInt(u64, data[0..8], .little);
+    const packet_size = std.mem.readInt(u32, data[8..12], .little);
+    const server_len: usize = std.mem.readInt(u16, data[12..14], .little);
+    const enc_len: usize = std.mem.readInt(u16, data[14..16], .little);
+    if (data.len != UPLOAD_HEADER_LEN + server_len + enc_len) return error.InvalidUploadHeader;
+    return .{
+        .blob_size = blob_size,
+        .packet_size = packet_size,
+        .server_name = data[UPLOAD_HEADER_LEN..][0..server_len],
+        .encrypted_name = data[UPLOAD_HEADER_LEN + server_len ..][0..enc_len],
+    };
+}
+
+/// One line of a `list_response`: `<server_name>\t<encrypted_name>`.
+/// Legacy responses (no tab) are accepted and interpreted as the same
+/// string for both fields so an old name still decrypts.
+pub const ListEntry = struct {
+    server_name: []const u8,
+    encrypted_name: []const u8,
+
+    pub fn format(self: ListEntry, allocator: std.mem.Allocator) ![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}\t{s}", .{ self.server_name, self.encrypted_name });
+    }
+
+    pub fn parse(line: []const u8) ?ListEntry {
+        if (line.len == 0) return null;
+        if (std.mem.indexOfScalar(u8, line, '\t')) |tab| {
+            const server_name = line[0..tab];
+            const encrypted_name = line[tab + 1 ..];
+            if (server_name.len == 0) return null;
+            if (std.mem.indexOfScalar(u8, encrypted_name, '\t') != null) return null;
+            return .{ .server_name = server_name, .encrypted_name = encrypted_name };
+        }
+        return .{ .server_name = line, .encrypted_name = line };
+    }
+};
+
 /// Feature mask carried by an authentication success payload, or 0
 /// for a legacy server that only sent the 4-byte tier.
 pub fn authPayloadFeatures(payload: []const u8) u32 {
@@ -1846,6 +1934,51 @@ test "auth success feature bits are backward compatible" {
     try std.testing.expect(features & AUTH_FEATURE_PLAINTEXT_SHARING != 0);
     try std.testing.expectEqual(AUTH_FEATURES_SUPPORTED, features);
     try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, extended[0..4], .little));
+}
+
+test "upload header round-trips both server id and encrypted name" {
+    const a = std.testing.allocator;
+    const sid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const enc = "deadbeefcafe";
+    const hdr = try encodeUploadHeader(a, 12345, 4096, sid, enc);
+    defer a.free(hdr);
+    try std.testing.expectEqual(UPLOAD_HEADER_LEN + sid.len + enc.len, hdr.len);
+    const dec = try decodeUploadHeader(hdr);
+    try std.testing.expectEqual(@as(u64, 12345), dec.blob_size);
+    try std.testing.expectEqual(@as(u32, 4096), dec.packet_size);
+    try std.testing.expectEqualStrings(sid, dec.server_name);
+    try std.testing.expectEqualStrings(enc, dec.encrypted_name);
+
+    // Replace uploads carry no encrypted name.
+    const repl = try encodeUploadHeader(a, 0, 1, sid, "");
+    defer a.free(repl);
+    const rdec = try decodeUploadHeader(repl);
+    try std.testing.expectEqualStrings(sid, rdec.server_name);
+    try std.testing.expectEqual(@as(usize, 0), rdec.encrypted_name.len);
+
+    try std.testing.expectError(error.InvalidUploadHeader, decodeUploadHeader("short"));
+    try std.testing.expectError(error.InvalidUploadHeader, decodeUploadHeader(hdr[0 .. hdr.len - 1]));
+    try std.testing.expectError(error.InvalidUploadHeader, decodeUploadHeader(hdr[0 .. UPLOAD_HEADER_LEN - 1]));
+}
+
+test "list entry format/parse and legacy fallback" {
+    const a = std.testing.allocator;
+    const line = try (ListEntry{ .server_name = "abcd", .encrypted_name = "1234" }).format(a);
+    defer a.free(line);
+    try std.testing.expectEqualStrings("abcd\t1234", line);
+    const p = ListEntry.parse(line).?;
+    try std.testing.expectEqualStrings("abcd", p.server_name);
+    try std.testing.expectEqualStrings("1234", p.encrypted_name);
+    // Empty encrypted name (shared placeholder) is valid.
+    const empty = ListEntry.parse("abcd\t").?;
+    try std.testing.expectEqualStrings("abcd", empty.server_name);
+    try std.testing.expectEqual(@as(usize, 0), empty.encrypted_name.len);
+    // Legacy single-field line.
+    const legacy = ListEntry.parse("deadbeef").?;
+    try std.testing.expectEqualStrings("deadbeef", legacy.server_name);
+    try std.testing.expectEqualStrings("deadbeef", legacy.encrypted_name);
+    try std.testing.expect(ListEntry.parse("") == null);
+    try std.testing.expect(ListEntry.parse("\tabc") == null);
 }
 
 test "constants" {

@@ -16,3 +16,6 @@
 [submodule "libs/jprotocol"]
 	path = libs/jprotocol
 	url = https://github.com/JordanGrant3D/jprotocol
+[submodule "libs/Ultralight"]
+	path = libs/Ultralight
+	url = https://github.com/ultralight-ux/Ultralight.git
