@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const client_tui = @import("client_tui.zig");
+const build_options = @import("build_options");
 const jn = @import("jnet");
 const jqueue = @import("jqueue");
 const jvalidate = @import("jvalidate");
@@ -22,7 +23,7 @@ const jtotp = @import("jtotp");
 // Configuration
 // ============================================================
 
-pub const VERSION = "1.0.2";
+pub const VERSION = "1.0.3";
 const APP_NAME = "jcloud-client";
 
 pub const MAX_USERNAME_LEN = jvalidate.MAX_USERNAME_LEN;
@@ -678,6 +679,52 @@ pub fn isOwnPlaintextFile(conn: *ClientConn, allocator: std.mem.Allocator, io: s
     return state == .owned_plaintext;
 }
 
+/// One row of the server's `list_response`: the fixed-length random
+/// server file id (64 lowercase hex) and the client-encrypted real
+/// name stored in the server's global `names` map. Shared entries
+/// carry an empty encrypted name (the grantee gets the plaintext name
+/// from the share list instead).
+pub const ListedFile = struct {
+    server_name: []u8,
+    encrypted_name: []u8,
+};
+
+pub fn freeListedFiles(allocator: std.mem.Allocator, files: []ListedFile) void {
+    for (files) |f| {
+        allocator.free(f.server_name);
+        allocator.free(f.encrypted_name);
+    }
+    allocator.free(files);
+}
+
+/// Fetch the logged-in account's file list as `(server_id, encrypted_name)`
+/// pairs. Legacy single-field lines are accepted (both fields equal).
+pub fn fetchFileList(conn: *ClientConn, allocator: std.mem.Allocator, io: std.Io) ![]ListedFile {
+    const resp = try sendRequestAwaitSlot(conn, allocator, io, .list, &.{});
+    defer allocator.free(resp.rawData);
+    if (resp.kind == .failure) return error.ServerRejected;
+    if (resp.kind != .list_response) return error.Protocol;
+    var out: std.ArrayList(ListedFile) = .empty;
+    errdefer {
+        for (out.items) |f| {
+            allocator.free(f.server_name);
+            allocator.free(f.encrypted_name);
+        }
+        out.deinit(allocator);
+    }
+    var lines = std.mem.splitScalar(u8, resp.rawData, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = jp.ListEntry.parse(line) orelse continue;
+        const server_name = try allocator.dupe(u8, parsed.server_name);
+        errdefer allocator.free(server_name);
+        const encrypted_name = try allocator.dupe(u8, parsed.encrypted_name);
+        errdefer allocator.free(encrypted_name);
+        try out.append(allocator, .{ .server_name = server_name, .encrypted_name = encrypted_name });
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
 /// One parsed share-list line, with owned strings.
 pub const ShareEntry = struct {
     other: []u8,
@@ -903,27 +950,26 @@ pub const Blob = struct {
     // server. The master key itself is NEVER sent to the server, even
     // encrypted. See jp.encryptFile / jp.decryptFile.
 
-    /// Blob name sent to the server:
+    /// Client-encrypted file name stored in the server's global
+    /// server-id -> encrypted-name map:
     ///   name_nonce(12) || encrypt_with_masterkey( dataName )
     /// Hex-encoded so it can never contain 0x0A / `\n` and is
     /// filename-safe for the server. The server only ever sees this
     /// encrypted name; it never learns `dataName`.
     ///
-    /// DETERMINISTIC + NO per-file id: the same `dataName` under the
-    /// same master key always produces the SAME server name. There is
-    /// no separate random id appended, and the (non-secret) ChaCha20
-    /// `name_nonce` is NOT random — it is `SHA-256(dataName)[0..12]`,
-    /// so it is unique per name and re-derivable. `name_nonce` is
-    /// carried inside the name only so `getBlobName` can reverse it;
-    /// it is not an "id". ChaCha20-Poly1305 nonce is unique per
-    /// distinct name and only ever reused for the identical message.
+    /// DETERMINISTIC: the same `dataName` under the same master key
+    /// always produces the SAME encrypted name. The (non-secret)
+    /// ChaCha20 `name_nonce` is NOT random — it is
+    /// `SHA-256(dataName)[0..12]`, so it is unique per name and
+    /// re-derivable. ChaCha20-Poly1305 nonce is unique per distinct
+    /// name and only ever reused for the identical message.
     ///
-    /// Uniqueness: because the name is deterministic, encrypting a
-    /// `dataName` that is already stored yields an already-used server
-    /// name — the server rejects a duplicate (`send_data` is refused),
-    /// so no file can overwrite another. Pull/rm can recompute this
-    /// name from the plaintext `dataName` + master key.
-    pub fn makeBlobName(allocator: std.mem.Allocator, master_key: [MasterKey]u8, dataName: []const u8) ![]u8 {
+    /// This is no longer the client-visible server name: that is a
+    /// separate fixed-length random 256-bit id (`makeServerName`).
+    /// The server still rejects a duplicate encrypted name for the
+    /// same account, and lookup of an existing own plaintext file
+    /// matches this encrypted name via the server list.
+    pub fn makeEncryptedName(allocator: std.mem.Allocator, master_key: [MasterKey]u8, dataName: []const u8) ![]u8 {
         // Deterministic 12-byte nonce: SHA-256(dataName)[0..12].
         var name_nonce: [SymmetricAead.nonce_length]u8 = undefined;
         var name_hash: [32]u8 = undefined;
@@ -940,6 +986,16 @@ pub const Blob = struct {
         @memcpy(combined[0..SymmetricAead.nonce_length], &name_nonce);
         @memcpy(combined[SymmetricAead.nonce_length..], enc);
         return hexEncode(allocator, combined);
+    }
+
+    /// Fresh random server-side file id: 256 random bits rendered as
+    /// 64 lowercase hex characters. This is the name the client sees
+    /// and uses for all file operations and sharing; it is independent
+    /// of the account and globally unique on the server.
+    pub fn makeServerName(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+        var raw: [32]u8 = undefined;
+        try io.randomSecure(&raw);
+        return std.fmt.allocPrint(allocator, "{x}", .{raw});
     }
 
     pub fn getBlobName(
@@ -1252,6 +1308,33 @@ test "share durations: suffixes, bare seconds, never, invalid" {
     try std.testing.expectEqualStrings("in 40s", formatShareRemaining(0, 40, &buf));
 }
 
+test "blob names: deterministic encrypted name vs random 256-bit server id" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var master_key: [MasterKey]u8 = undefined;
+    for (&master_key, 0..) |*b, i| b.* = @intCast(i + 1);
+
+    const enc1 = try Blob.makeEncryptedName(alloc, master_key, "report final.pdf");
+    defer alloc.free(enc1);
+    const enc2 = try Blob.makeEncryptedName(alloc, master_key, "report final.pdf");
+    defer alloc.free(enc2);
+    try std.testing.expectEqualStrings(enc1, enc2);
+    const plain = try Blob.getBlobName(alloc, master_key, enc1);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("report final.pdf", plain);
+
+    const sid1 = try Blob.makeServerName(alloc, io);
+    defer alloc.free(sid1);
+    const sid2 = try Blob.makeServerName(alloc, io);
+    defer alloc.free(sid2);
+    try std.testing.expectEqual(@as(usize, 64), sid1.len);
+    try std.testing.expectEqual(@as(usize, 64), sid2.len);
+    try std.testing.expect(!std.mem.eql(u8, sid1, sid2));
+    for (sid1) |c| {
+        try std.testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+    }
+}
+
 /// Gathers a byte stream (blob header || ciphertext || tag) into
 /// `data` packets of exactly the negotiated packet size, so a push
 /// only ever holds one packet of ciphertext in memory — files of
@@ -1295,11 +1378,8 @@ pub fn uploadPlainFileToServer(
     server_name: []const u8,
 ) !void {
     const packet_size = try Blob.optimalPacketSize(allocator, @intCast(plain_size));
-    const header = try allocator.alloc(u8, 12 + server_name.len);
+    const header = try jp.encodeUploadHeader(allocator, plain_size, @intCast(packet_size), server_name, "");
     defer allocator.free(header);
-    std.mem.writeInt(u64, header[0..8], plain_size, .little);
-    std.mem.writeInt(u32, header[8..12], @intCast(packet_size), .little);
-    @memcpy(header[12..], server_name);
 
     var resp = try sendRequestAwaitSlot(conn, allocator, io, .send_plain, header);
     defer allocator.free(resp.rawData);
@@ -1361,11 +1441,8 @@ fn uploadEncryptedReplaceFile(
     const encrypted_len: u64 = plain_size + jp.FILE_OVERHEAD;
     const packet_size = try Blob.optimalPacketSize(allocator, @intCast(encrypted_len));
 
-    const header = try allocator.alloc(u8, 12 + server_name.len);
+    const header = try jp.encodeUploadHeader(allocator, encrypted_len, @intCast(packet_size), server_name, "");
     defer allocator.free(header);
-    std.mem.writeInt(u64, header[0..8], encrypted_len, .little);
-    std.mem.writeInt(u32, header[8..12], @intCast(packet_size), .little);
-    @memcpy(header[12..], server_name);
 
     var resp = try sendRequestAwaitSlot(conn, allocator, io, .send_encrypted, header);
     defer allocator.free(resp.rawData);
@@ -2194,7 +2271,7 @@ fn runMain(init: std.process.Init) !void {
         _ = applyPublishedServerHost(io, allocator);
     }
 
-    if (!opts.headless) {
+    if (!opts.headless and !build_options.gui) {
         const tty_in = Io.File.stdin().isTty(io) catch false;
         const tty_out = Io.File.stdout().isTty(io) catch false;
         if (!tty_in or !tty_out) {
