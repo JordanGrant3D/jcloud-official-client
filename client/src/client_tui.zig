@@ -581,18 +581,27 @@ fn doRefresh(state: *State, p: JobParams) JobResult {
         defer alloc.free(resp.rawData);
         if (resp.kind != .list_response) return errResult(alloc, .refresh, "Refresh failed", error.Protocol);
         var it = std.mem.splitScalar(u8, resp.rawData, '\n');
-        while (it.next()) |name| {
-            if (name.len == 0) continue;
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            const parsed = jp.ListEntry.parse(line) orelse continue;
+            const server_owned = alloc.dupe(u8, parsed.server_name) catch continue;
+            // Encrypted names are stored in the global names map; a
+            // shared placeholder has none (its plaintext name is
+            // filled in from share_shared_list below), and legacy
+            // single-field lines fall back to the raw line.
+            const enc_name = if (parsed.encrypted_name.len > 0)
+                parsed.encrypted_name
+            else
+                parsed.server_name;
             const plain_owned: []const u8 = blk: {
-                if (client.Blob.getBlobName(alloc, master_key, name)) |pt| {
+                if (client.Blob.getBlobName(alloc, master_key, enc_name)) |pt| {
                     break :blk pt;
                 } else |_| {
-                    break :blk alloc.dupe(u8, name) catch continue;
+                    break :blk alloc.dupe(u8, enc_name) catch {
+                        alloc.free(server_owned);
+                        continue;
+                    };
                 }
-            };
-            const server_owned = alloc.dupe(u8, name) catch {
-                alloc.free(plain_owned);
-                continue;
             };
             entries.append(alloc, .{ .plain = plain_owned, .server_name = server_owned }) catch {
                 alloc.free(plain_owned);
@@ -740,15 +749,35 @@ fn uploadInner(state: *State, p: JobParams) !struct { remote: []const u8, size: 
     try io.randomSecure(&file_nonce);
     defer std.crypto.secureZero(u8, @volatileCast(file_nonce[0..]));
 
-    const blob_name = try client.Blob.makeBlobName(alloc, master_key, data_name);
-    defer alloc.free(blob_name);
+    const encrypted_name = try client.Blob.makeEncryptedName(alloc, master_key, data_name);
+    defer alloc.free(encrypted_name);
 
-    // Owner updating a currently shared (plaintext) file: replace
+    // Match an existing own file by its deterministic encrypted name
+    // (the visible server name is a random id now). This finds an own
+    // plaintext file to replace in place without duplicating, and
+    // reproduces the old duplicate-name rejection for encrypted files.
+    var existing_server_name: ?[]u8 = null;
+    defer if (existing_server_name) |s| alloc.free(s);
+    {
+        const listed = try client.fetchFileList(conn, alloc, io);
+        defer client.freeListedFiles(alloc, listed);
+        for (listed) |entry| {
+            if (entry.encrypted_name.len == 0) continue;
+            if (std.mem.eql(u8, entry.encrypted_name, encrypted_name)) {
+                existing_server_name = try alloc.dupe(u8, entry.server_name);
+                break;
+            }
+        }
+    }
+    // Owner updating a currently shared (or plaintext) file: replace
     // its bytes in place, preserving every live grant.
-    if (try client.isOwnPlaintextFile(conn, alloc, io, blob_name)) {
+    if (existing_server_name) |sid| {
+        if (!(try client.isOwnPlaintextFile(conn, alloc, io, sid))) {
+            return error.DuplicateOrStorage;
+        }
         state.prog_total.store(plain_size, .release);
         state.prog_done.store(0, .release);
-        client.uploadPlainFileToServer(conn, alloc, io, p.local_path, plain_size, blob_name) catch |e| {
+        client.uploadPlainFileToServer(conn, alloc, io, p.local_path, plain_size, sid) catch |e| {
             state.prog_total.store(0, .release);
             state.prog_done.store(0, .release);
             return e;
@@ -757,7 +786,7 @@ fn uploadInner(state: *State, p: JobParams) !struct { remote: []const u8, size: 
         state.prog_done.store(0, .release);
         const own_sidecar = try std.mem.concat(alloc, u8, &.{ p.local_path, ".jcloud-name" });
         defer alloc.free(own_sidecar);
-        client.Blob.writeFileAbsolute(io, own_sidecar, blob_name) catch {};
+        client.Blob.writeFileAbsolute(io, own_sidecar, sid) catch {};
         return .{ .remote = try alloc.dupe(u8, data_name), .size = plain_size };
     }
 
@@ -765,11 +794,10 @@ fn uploadInner(state: *State, p: JobParams) !struct { remote: []const u8, size: 
     const encrypted_len: u64 = plain_size + jp.FILE_OVERHEAD;
     const packet_size = try client.Blob.optimalPacketSize(alloc, @intCast(encrypted_len));
 
-    const header = try alloc.alloc(u8, 12 + blob_name.len);
+    const server_name = try client.Blob.makeServerName(alloc, io);
+    defer alloc.free(server_name);
+    const header = try jp.encodeUploadHeader(alloc, encrypted_len, @intCast(packet_size), server_name, encrypted_name);
     defer alloc.free(header);
-    std.mem.writeInt(u64, header[0..8], encrypted_len, .little);
-    std.mem.writeInt(u32, header[8..12], @intCast(packet_size), .little);
-    @memcpy(header[12..], blob_name);
 
     // Phase 1: storage/duplicate check before any data is sent.
     try client.sendPacket(conn, alloc, .send_data, header);
@@ -826,10 +854,10 @@ fn uploadInner(state: *State, p: JobParams) !struct { remote: []const u8, size: 
     if (done.kind == .failure) return error.ServerRejected;
     if (done.kind != .success) return error.Protocol;
 
-    // Sidecar: remember the server name.
+    // Sidecar: remember the server id.
     const sidecar = try std.mem.concat(alloc, u8, &.{ p.local_path, ".jcloud-name" });
     defer alloc.free(sidecar);
-    client.Blob.writeFileAbsolute(io, sidecar, blob_name) catch {};
+    client.Blob.writeFileAbsolute(io, sidecar, server_name) catch {};
 
     return .{ .remote = try alloc.dupe(u8, data_name), .size = plain_size };
 }
@@ -4286,7 +4314,7 @@ pub fn run(init: std.process.Init, headless: bool) !void {
             const fake = try alloc.alloc(FileEntry, 1);
             fake[0] = .{
                 .plain = try alloc.dupe(u8, "headless-check.txt"),
-                .server_name = try alloc.dupe(u8, "0123456789abcdef"),
+                .server_name = try alloc.dupe(u8, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
                 .size = 3,
             };
             state.files = fake;
@@ -4302,7 +4330,7 @@ pub fn run(init: std.process.Init, headless: bool) !void {
             // Share screen for the fake file above.
             state.mode = .share;
             state.share_ctx_plain = try alloc.dupe(u8, "headless-check.txt");
-            state.share_ctx_server = try alloc.dupe(u8, "0123456789abcdef");
+            state.share_ctx_server = try alloc.dupe(u8, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
             try app.draw(&state, render);
             const snap_share = try app.snapshot();
             printOut(io, snap_share);

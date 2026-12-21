@@ -217,7 +217,7 @@ The TUI dialog also lists who the file is currently shared with, and
 `x` there revokes the selected share.
 
 **What happens on disk.** The first share converts the owner's existing
-encrypted blob into one plaintext blob **under the same manifest entry**
+encrypted blob into one plaintext blob **under the same server file id**
 (download, decrypt locally, replace in place — no duplicate file). While
 any grant exists the file is plaintext, and the owner's upload updates
 that same plaintext entry so live grants keep working. Revoking the
@@ -232,7 +232,7 @@ holding the master key) and publishes the public half to the server at
 login. To share, the owner seals the file's plaintext name for the
 recipient's public key (ephemeral X25519 + HKDF + ChaCha20-Poly1305);
 the server stores only that opaque blob plus grant metadata (both
-usernames, the server-side file name, write bit, expiry). The recipient
+usernames, the server file id, write bit, expiry). The recipient
 sees the shared file under its real name, download writes the server's
 plaintext bytes as-is, and an upload to the same name replaces them
 when (and only when) the grant allows writing — under the owner's
@@ -290,10 +290,13 @@ service side; the client surfaces the relevant errors in the TUI.
   key derived from the user master key** (HKDF-SHA256 — the master key
   never encrypts data or the file key directly). The **master key is
   never sent**: the client hard-blocks any request containing the raw
-  or base58 master key. Blob names are deterministically encrypted
+  or base58 master key. The client-visible server file name is a
+  fixed-length random 256-bit id (64 lowercase hex chars), globally
+  unique and independent of account; the deterministic encrypted name
   (`name_nonce=SHA256(name)` + ChaCha20-Poly1305 under the master key)
-  so the service can't read file names; the service is not involved in
-  the key derivation.
+  is stored in the server's id -> encrypted-name map, so the service
+  can't read file names; the service is not involved in the key
+  derivation.
 - **Sharing** is the deliberate exception: a shared file is converted to
   one plaintext server-side blob (same manifest entry) so the service
   can serve it to the grantee; unshared files stay encrypted. Each
