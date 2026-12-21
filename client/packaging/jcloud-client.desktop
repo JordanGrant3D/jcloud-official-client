@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=jcloud client
+Comment=End-to-end encrypted file and message client
+Exec=jcloud-client
+Icon=jcloud-client
+Terminal=false
+Categories=Network;FileTransfer;
