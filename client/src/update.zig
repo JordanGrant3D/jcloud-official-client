@@ -1,10 +1,11 @@
 //! Self-update support for the jcloud client.
 //!
 //! Checks the latest GitHub release, selects the asset that matches the
-//! running platform, downloads and extracts it, replaces the running
-//! executable, and restarts the client. Nothing here prints to stdout/stderr;
-//! the TUI drives these functions from a background thread and reports
-//! progress/errors through its own screen.
+//! running platform, downloads and extracts it, and replaces the running
+//! executable. The client then shuts down; the user starts it again to run
+//! the new version. Nothing here prints to stdout/stderr; the TUI drives
+//! these functions from a background thread and reports progress/errors
+//! through its own screen.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -306,6 +307,31 @@ fn envTempDir(name: [*:0]const u8) ?[]const u8 {
     return value;
 }
 
+const deleted_marker = " (deleted)";
+
+/// Linux appends ` (deleted)` to `/proc/self/exe` once the running
+/// executable's path has been replaced on disk (for example by
+/// `installUpdate`). The real path still exists and now holds the new
+/// binary, so strip the marker to get the real path.
+fn stripDeletedMarker(path: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, path, deleted_marker)) return path[0 .. path.len - deleted_marker.len];
+    return path;
+}
+
+/// Path of the running executable, without Linux's trailing ` (deleted)`
+/// marker after a self-replacement.
+pub fn executablePathAlloc(io: Io, allocator: std.mem.Allocator) ![]u8 {
+    const raw = try std.process.executablePathAlloc(io, allocator);
+    const clean = stripDeletedMarker(raw);
+    if (clean.len == raw.len) return raw;
+    const trimmed = allocator.dupe(u8, clean) catch |err| {
+        allocator.free(raw);
+        return err;
+    };
+    allocator.free(raw);
+    return trimmed;
+}
+
 fn tempBaseDir(io: Io, allocator: std.mem.Allocator) ![]u8 {
     const candidates: []const [*:0]const u8 = if (builtin.os.tag == .windows)
         &.{ "TEMP", "TMP" }
@@ -411,7 +437,7 @@ fn moveFileWithRetry(io: Io, src_path: []const u8, dest_path: []const u8) !void 
 /// a temporary directory, and the extracted binary is renamed to match the
 /// currently running executable before installation. On POSIX the running
 /// executable is replaced atomically (the running process keeps its old inode
-/// until it restarts). On Windows the old executable is renamed aside first.
+/// until it exits). On Windows the old executable is renamed aside first.
 pub fn installUpdate(
     io: Io,
     allocator: std.mem.Allocator,
@@ -421,7 +447,7 @@ pub fn installUpdate(
     const platform = currentPlatform() orelse return error.UnsupportedPlatform;
     if (!std.mem.eql(u8, release.asset_name, platform.asset_name)) return error.NoMatchingAsset;
 
-    const exe_path_owned = try std.process.executablePathAlloc(io, allocator);
+    const exe_path_owned = try executablePathAlloc(io, allocator);
     defer allocator.free(exe_path_owned);
     const exe_path: []const u8 = exe_path_owned;
     if (std.fs.path.dirname(exe_path) == null) return error.InvalidExePath;
@@ -496,43 +522,10 @@ pub fn installUpdate(
     reportProgress(progress, 0, 0);
 }
 
-/// Replace the current process with the executable at `exe_path` (POSIX), or
-/// spawn it and exit the current process (Windows). Must be called after the
-/// terminal has been restored. Retries transient filesystem errors (such as
-/// the new binary not being visible yet) for up to 30 seconds.
-pub fn restart(io: Io, exe_path: []const u8, argv: []const []const u8) !void {
-    const deadline = retryDeadline(io);
-    if (comptime builtin.os.tag == .windows) {
-        while (true) {
-            var child = std.process.spawn(io, .{
-                .exe = .{ .explicit = .{ .dir = .cwd(), .path = exe_path } },
-                .argv = argv,
-                .stdin = .inherit,
-                .stdout = .inherit,
-                .stderr = .inherit,
-            }) catch |err| {
-                if (retryFsAfterError(io, deadline, err)) continue;
-                return err;
-            };
-            _ = &child;
-            std.process.exit(0);
-        }
-    } else {
-        while (true) {
-            replaceProcess(io, .{
-                .exe = .{ .explicit = .{ .dir = .cwd(), .path = exe_path } },
-                .argv = argv,
-            }) catch |err| {
-                if (retryFsAfterError(io, deadline, err)) continue;
-                return err;
-            };
-            return;
-        }
-    }
-}
-
-fn replaceProcess(io: Io, options: std.process.ReplaceOptions) !void {
-    return std.process.replace(io, options);
+test "strip Linux deleted marker from executable path" {
+    try std.testing.expectEqualStrings("/home/user/bin/client", stripDeletedMarker("/home/user/bin/client (deleted)"));
+    try std.testing.expectEqualStrings("/home/user/bin/client", stripDeletedMarker("/home/user/bin/client"));
+    try std.testing.expectEqualStrings("", stripDeletedMarker(" (deleted)"));
 }
 
 test "version comparison" {

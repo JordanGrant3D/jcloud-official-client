@@ -1,17 +1,21 @@
 # jcloud client
 
-The **jcloud** client: a full-screen TUI for an end-to-end encrypted
-file service. It speaks a custom binary protocol (v2) over the
-**`jnet`** transport (Ed25519-pinned handshake, forward-secret X25519
-session keys, ChaCha20-Poly1305 records) with **OTP-only**
-authentication (no passwords). The service can't read your files, file
-names, or master key — except files you explicitly share, which are
-stored as a plaintext copy until the last share is revoked. The client
-runs on **Linux**, **macOS**, and **Windows** and is written in **Zig**.
+The **jcloud** client: a website-style desktop GUI for an end-to-end
+encrypted file service, with a full-screen terminal UI as a fallback.
+It speaks a custom binary protocol (v2) over the **`jnet`** transport
+(Ed25519-pinned handshake, forward-secret X25519 session keys,
+ChaCha20-Poly1305 records) with **OTP-only** authentication (no
+passwords). The service can't read your files, file names, or master
+key — except files you explicitly share, which are stored as a plaintext
+copy until the last share is revoked. The client runs on **Linux**,
+**macOS**, and **Windows** and is written in **Zig**.
 
-This repository contains only the client (`client/`) and the standalone
-Zig libraries it uses (`libs/`). The full-screen TUI is the only
-interface.
+The GUI is an HTML/CSS/JS front end rendered by **Ultralight**
+(WebKit), driven from Zig through a JSON component bridge. The same
+screens are also rendered in the terminal by the `tui` backend.
+
+This repository contains only the client (`client/`) and the
+standalone Zig libraries it uses (`libs/`).
 
 ## Build
 
@@ -20,11 +24,23 @@ and crypto are pure Zig standard library — no OpenSSL or other system
 libraries.
 
 ```
-cd client && zig build -Doptimize=ReleaseSafe     # -> client/zig-out/bin/client
-cd client && zig build                            # debug build
+cd client && zig build -Doptimize=ReleaseSafe     # -> client/zig-out/bin/client (GUI)
+cd client && zig build                            # debug build (client + client-tui)
 cd client && zig build test                       # unit tests (core + TUI)
 cd client && zig build release                    # cross-build all release binaries
 ```
+
+`zig build` produces two binaries on the host: `client` (the
+Ultralight GUI) and `client-tui` (the terminal UI). On a cross target
+(`-Dtarget=...`) only the terminal client is built, since the
+Ultralight SDK is distributed as host binaries.
+
+The GUI links the prebuilt Ultralight SDK from
+`libs/ultralight-sdk/<platform>/` (headers in `include/`, engine
+libraries and `resources/` per platform). The upstream renderer source
+is vendored as the `libs/Ultralight` git submodule; the engine itself is
+a proprietary binary distributed by [ultralig.ht](https://ultralig.ht),
+so the SDK runtime files are not committed.
 
 `zig build release` produces six binaries in `client/zig-out/bin/`:
 macOS, Linux, and Windows, each for x86_64 and arm64
@@ -40,20 +56,22 @@ binaries are committed; build on the target.**
 
 Pushing a version tag (for example `v1.0.0`) runs
 `.github/workflows/release.yml`: GitHub Actions cross-builds all six
-targets (macOS, Linux, and Windows on x86_64 and arm64), packages them
+targets (macOS, Linux, and Windows on x86_64 and arm64) as terminal
+clients (the Ultralight GUI needs the SDK for each target and is built
+on the host), packages them
 (`.tar.gz` for macOS/Linux, `.zip` for Windows) with `SHA256SUMS.txt`,
 and publishes them to a GitHub Release. The workflow can also be run
 manually with **Actions → Release → Run workflow** and a tag name.
 
 ### Automatic updates
 
-Every time the TUI starts (except `--headless`), the client checks GitHub
+Every time the client starts (except `--headless`), it checks GitHub
 Releases for a newer version. When one exists, an update screen offers
 **Yes — Update** and **Skip**. Updating downloads the asset for the current
 OS and architecture (`jcloud-client-{linux|macos|windows}-{x86_64|arm64}`),
-replaces the running executable, and restarts the client with the same
-arguments. If the check fails or the latest release is not newer, the
-client goes straight to the login screen.
+replaces the running executable, and closes the client. Start the client
+again to run the new version. If the check fails or the latest release is
+not newer, the client goes straight to the login screen.
 
 ### With Nix
 
@@ -93,19 +111,27 @@ via `zig build test`, and an MIT LICENSE). App-specific code lives in
   over the blocking `jnet` connection.
 - `jtotp` — TOTP/HOTP generation + constant-time verification and
   `otpauth://` URIs.
+- `Ultralight` (submodule) — upstream Ultralight renderer source; the
+  GUI links the prebuilt SDK instead.
+- `ultralight-sdk` — vendored Ultralight/AppCore SDK headers plus the
+  per-platform engine libraries and resources (runtime files ignored by
+  git).
 
 `client/` contains the client executable: `main.zig` is a thin entry
 point over `client.zig` (pinned connection management, local master-key
-storage, protocol helpers, sharing, CLI parsing), and `client_tui.zig`
-is the full-screen TUI over that silent core (plus the built-in QR
-encoder in `qr.zig`).
+storage, protocol helpers, sharing, CLI parsing), `client_gui.zig` is
+the HTML/Ultralight front end over that silent core, `client_tui.zig`
+is the full-screen terminal UI (plus the built-in QR encoder in
+`qr.zig`), and `web/` holds the GUI's HTML, CSS and JavaScript, which
+are embedded into the binary at build time.
 
 ## Run
 
 ```
-client                                   # TUI (fetches the published server address)
-client HOST PORT                         # TUI against a specific server (positional)
+client                                   # GUI (fetches the published server address)
+client HOST PORT                         # GUI against a specific server (positional)
 client --host HOST --port PORT           # same, named flags
+client-tui                               # terminal UI instead of the GUI
 client --headless                        # render the login screen to stdout and exit (smoke test)
 client --help                            # usage
 client --version                         # version
@@ -115,10 +141,18 @@ At startup the client fetches the server's address from the published
 `server_ip.txt` in the `jcloud-server-data` repo
 (`https://raw.githubusercontent.com/JordanGrant3D/jcloud-server-data/refs/heads/main/server_ip.txt`).
 A host given on the command line (`client HOST`, `--host HOST`)
-overrides the fetched address. Unless `--headless` is given, the TUI
-needs an interactive terminal (stdin and stdout must both be a TTY).
+overrides the fetched address. The GUI needs a desktop session; the
+terminal UI (`client-tui`) needs an interactive terminal (stdin and
+stdout must both be a TTY).
 
-The TUI is the only interface; unknown arguments are rejected.
+Unknown arguments are rejected.
+
+### GUI
+
+The GUI is a single-page app rendered by Ultralight: an app bar, file
+list, account/storage panel, forms and dialogs, with mouse and keyboard
+input. The page code lives in `client/src/web/` and talks to the Zig
+client through a JSON action queue.
 
 ### TUI
 
@@ -137,19 +171,22 @@ encrypted connection:
   taken name stops signup there), then the OTP secret is shown once to
   save in your authenticator app — as a scannable QR code rendered in
   the terminal by the client itself (no external tool needed) — and
-  account creation is sent only once you fill in the code (the 5-second
-  completion window starts at that submit, so scanning the QR code
-  first does not count against you). The freshly generated master key
+  account creation is sent only once you fill in the code; the server
+  verifies it against the OTP secret and only creates the account if
+  it matches). The freshly generated master key
   is then shown once to write down.
 - **Files**: decrypted names + sizes, account tier/storage pane,
-  `r` refresh. Keys: `u` upload (path field with `~` expansion, an
-  optional server-side name, and a small local file browser),
-  `d` download (defaults to `~/Downloads/<name>`), `s` share
-  (the **[Share]** button shown on each file — clickable in the
-  selected-file pane too — opens the share dialog; see
+  `r` refresh. Keys: `u` upload (absolute-path field with `~`
+  expansion plus an optional server-side name; when an OS file
+  browser is available, **Browse...** opens the native file picker,
+  otherwise the absolute-path field is used directly), `d` download
+  (defaults to `~/Downloads/<name>`; **Browse...** opens the native
+  save dialog when available, with the same absolute-path fallback),
+  `s` share (the **[Share]** button shown on each file — clickable in
+  the selected-file pane too — opens the share dialog; see
   **Sharing files** below), `x` delete (press twice to confirm),
   `D` delete your account (type your exact username + OTP code; the
-  OTP is verified by the server), `l` logout, `q`/Esc quit. Transfers
+  OTP is verified by the server), `l` logout, `q` quit (Esc never quits). Transfers
   run in the background with a live progress readout.
 - `--headless` renders the screens to stdout and exits (smoke test, no
   TTY needed).
@@ -240,9 +277,9 @@ service side; the client surfaces the relevant errors in the TUI.
   availability first (`username_check`), issues the OTP secret with no
   account yet (`signup_secret`, remembered on the connection), and the
   client sends `create_account` (`username\n<code>`) only once the
-  code is filled in — the **5-second completion window starts at that
-  submit** (`signup_confirm`), so time spent scanning the QR code does
-  not count; a wrong code creates nothing. Account deletion
+  code is filled in; the server verifies it against that secret and
+  only creates the account on a correct code — a wrong code writes
+  nothing. Account deletion
   (`delete_account`) requires login plus a correct OTP code checked
   server-side, and the client additionally requires typing the exact
   username. Per-IP/per-account OTP lockouts, throttling, packet caps,
