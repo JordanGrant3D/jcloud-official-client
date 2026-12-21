@@ -84,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           ext="${{ matrix.ext }}"
-          name="jcloud-client-${{ matrix.os }}-${{ matrix.arch }}"
+          name="jcloud-client-${{ matrix.os }}-${{ matrix.arch }}-tui"
           binary="client/zig-out/bin/client${ext}"
           mkdir -p dist
 
@@ -102,7 +102,7 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: jcloud-client-${{ matrix.os }}-${{ matrix.arch }}
+          name: jcloud-client-${{ matrix.os }}-${{ matrix.arch }}-tui
           path: dist/*
           if-no-files-found: error
           retention-days: 7
@@ -168,7 +168,9 @@ jobs:
         working-directory: client
         run: |
           rm -rf zig-out
-          zig build -Doptimize=ReleaseSafe
+          # Baseline CPU: the runner's native features (e.g. AVX512-FP16)
+          # would crash on older CPUs with "Illegal instruction".
+          zig build -Dcpu=baseline -Doptimize=ReleaseSafe
 
       - name: Package linux GUI (tarball)
         shell: bash
