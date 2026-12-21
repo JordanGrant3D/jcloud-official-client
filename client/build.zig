@@ -199,10 +199,13 @@ pub fn build(b: *std.Build) void {
 
     // The Ultralight engine is distributed as prebuilt SDK binaries for
     // the host, so the web UI is only built for the machine running the
-    // build; other targets get the terminal client.
+    // build; other targets get the terminal client. The ABI must match
+    // too: the SDK and X11 libraries are glibc-only, so a musl target
+    // (e.g. -Dtarget=x86_64-linux-musl on a glibc host) cannot link them.
     const host = b.graph.host;
     const can_gui = target.result.os.tag == host.result.os.tag and
-        target.result.cpu.arch == host.result.cpu.arch;
+        target.result.cpu.arch == host.result.cpu.arch and
+        target.result.abi == host.result.abi;
 
     // ---------------------------------------------------------
     // Normal build (current host / selected target)
