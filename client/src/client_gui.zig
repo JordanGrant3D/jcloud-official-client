@@ -636,7 +636,7 @@ const Gui = struct {
     width: u32 = 1280,
     height: u32 = 800,
 
-    fn init(allocator: std.mem.Allocator) !Gui {
+    fn init(allocator: std.mem.Allocator, io: std.Io) !Gui {
         const settings = c.ulCreateSettings();
         defer c.ulDestroySettings(settings);
         c.ulSettingsSetForceCPURenderer(settings, true);
@@ -646,8 +646,13 @@ const Gui = struct {
         const app_name = ul.string("jcloud");
         defer c.ulDestroyString(app_name);
         c.ulSettingsSetAppName(settings, app_name);
-        // "." resolves to the executable's directory, where resources/ is installed.
-        const path_string = ul.string(".");
+        // Use the executable directory as the file-system base so
+        // Ultralight can find `resources/` next to the binary on Linux
+        // and inside `Contents/MacOS/` in a macOS .app bundle.
+        var exe_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const exe_dir_len = std.process.executableDirPath(io, &exe_dir_buf) catch 0;
+        const exe_dir: []const u8 = if (exe_dir_len == 0) "." else exe_dir_buf[0..exe_dir_len];
+        const path_string = ul.string(exe_dir);
         defer c.ulDestroyString(path_string);
         c.ulSettingsSetFileSystemPath(settings, path_string);
 
@@ -1066,7 +1071,7 @@ pub fn init(allocator: std.mem.Allocator, options: tui_core.AppOptions) !App {
         else => {},
     }
 
-    const gui = try Gui.init(allocator);
+    const gui = try Gui.init(allocator, io);
     app.gui = gui;
     app.mode = .gui;
     return app;
