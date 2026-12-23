@@ -19,3 +19,9 @@
 [submodule "libs/Ultralight"]
 	path = libs/Ultralight
 	url = https://github.com/ultralight-ux/Ultralight.git
+[submodule "libs/clay"]
+	path = libs/clay
+	url = https://github.com/nicbarker/clay
+[submodule "libs/raylib"]
+	path = libs/raylib
+	url = https://github.com/raysan5/raylib.git
