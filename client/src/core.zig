@@ -3696,6 +3696,8 @@ pub const UpdateChannel = enum {
     tui,
     /// Line-oriented terminal client (`jcloud_<os>_<arch>_terminal`).
     terminal,
+    /// Ultralight HTML GUI (`jcloud_<os>_<arch>_gui`).
+    gui,
 };
 
 pub fn platformForChannel(
@@ -3717,14 +3719,34 @@ pub fn platformForChannel(
     const frontend = switch (channel) {
         .tui => "tui",
         .terminal => "terminal",
+        .gui => "gui",
     };
     const base = std.fmt.comptimePrint("jcloud_{s}_{s}_{s}", .{ os_name, arch_name, frontend });
     if (os_tag == .windows) {
+        // No GUI Windows release is packaged.
+        if (channel == .gui) return null;
         return .{
             .asset_name = base ++ ".exe",
             .binary_name = base ++ ".exe",
             .kind = .raw,
         };
+    }
+    if (channel == .gui) {
+        if (os_tag == .linux) {
+            return .{
+                .asset_name = base ++ ".AppImage",
+                .binary_name = base ++ ".AppImage",
+                .kind = .raw,
+            };
+        }
+        if (os_tag == .macos) {
+            const app_bin = std.fmt.comptimePrint("{s}.app/Contents/MacOS/{s}", .{ base, base });
+            return .{
+                .asset_name = base ++ ".zip",
+                .binary_name = app_bin,
+                .kind = .zip,
+            };
+        }
     }
     return .{
         .asset_name = base,
@@ -4229,8 +4251,9 @@ pub fn installUpdate(
     allocator: std.mem.Allocator,
     release: Release,
     progress: Progress,
+    comptime channel: UpdateChannel,
 ) !void {
-    return installUpdateFor(io, allocator, release, progress, .tui);
+    return installUpdateFor(io, allocator, release, progress, channel);
 }
 
 test "strip Linux deleted marker from executable path" {
@@ -4277,6 +4300,20 @@ test "terminal update channel asset names" {
     const win_x64 = platformForChannel(.windows, .x86_64, .terminal).?;
     try std.testing.expectEqualStrings("jcloud_windows_x86_64_terminal.exe", win_x64.asset_name);
     try std.testing.expectEqualStrings("jcloud_windows_x86_64_terminal.exe", win_x64.binary_name);
+}
+
+test "gui update channel asset names" {
+    const linux_arm = platformForChannel(.linux, .aarch64, .gui).?;
+    try std.testing.expectEqualStrings("jcloud_linux_arm64_gui.AppImage", linux_arm.asset_name);
+    try std.testing.expectEqualStrings("jcloud_linux_arm64_gui.AppImage", linux_arm.binary_name);
+    try std.testing.expectEqual(AssetKind.raw, linux_arm.kind);
+
+    const mac_arm = platformForChannel(.macos, .aarch64, .gui).?;
+    try std.testing.expectEqualStrings("jcloud_macOS_arm64_gui.zip", mac_arm.asset_name);
+    try std.testing.expectEqualStrings("jcloud_macOS_arm64_gui.app/Contents/MacOS/jcloud_macOS_arm64_gui", mac_arm.binary_name);
+    try std.testing.expectEqual(AssetKind.zip, mac_arm.kind);
+
+    try std.testing.expect(platformForChannel(.windows, .x86_64, .gui) == null);
 }
 
 test "parse release JSON selects platform asset" {
