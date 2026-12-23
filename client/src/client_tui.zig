@@ -1,10 +1,9 @@
 //! Full-screen TUI for the jcloud client.
 //!
-//! Every network/file operation is delegated to the shared logic module
-//! `core.zig` (pinned `jnet` connection, deterministic encrypted blob names,
-//! streaming AEAD push/pull) on a background worker thread, so nothing ever
-//! prints over the interface. This file only renders screens, interprets
-//! input events and dispatches work to `core.zig`.
+//! Every network/file operation reuses the silent core of `client.zig`
+//! (pinned `jnet` connection, deterministic encrypted blob names,
+//! streaming AEGIS-256 push/pull) on a background worker thread, so
+//! nothing ever prints over the interface.
 //!
 //! Screens: a boot-time server-address prompt (skipped when a host
 //! was given on the command line), login (with a masked master-key
@@ -18,23 +17,15 @@
 
 const std = @import("std");
 const Io = std.Io;
-const client = @import("core.zig");
+const client = @import("client.zig");
 const qr = @import("qr.zig");
 const jp = @import("jprotocol");
+const jvalidate = @import("jvalidate");
+const jtotp = @import("jtotp");
 const tui = @import("tui");
-const update_mod = client;
+const update_mod = @import("update.zig");
 const file_picker = @import("file_picker.zig");
 const build_options = @import("build_options");
-
-// Core-owned operation data types and helpers.
-const FileEntry = client.FileEntry;
-const JobKind = client.JobKind;
-const JobParams = client.JobParams;
-const JobResult = client.JobResult;
-const jobLabel = client.jobLabel;
-const freeFiles = client.freeFiles;
-const freeParams = client.freeParams;
-const freeResult = client.freeResult;
 
 // ===========================================================================
 // Small helpers
@@ -51,6 +42,23 @@ fn bytesString(alloc: std.mem.Allocator, bytes: u64) ![]u8 {
     while (u < units.len - 1 and val >= 1024.0) : (u += 1) val /= 1024.0;
     if (u == 0) return std.fmt.allocPrint(alloc, "{d} {s}", .{ bytes, units[0] });
     return std.fmt.allocPrint(alloc, "{d:.2} {s}", .{ val, units[u] });
+}
+
+/// Expand a leading `~` (or `~/…`) using `home`; anything else, and
+/// a missing home, is returned unchanged (owned copy).
+fn expandHomeWith(alloc: std.mem.Allocator, home: ?[]const u8, text: []const u8) ![]u8 {
+    const h = home orelse return alloc.dupe(u8, text);
+    if (std.mem.eql(u8, text, "~")) return alloc.dupe(u8, h);
+    if (std.mem.startsWith(u8, text, "~/")) {
+        return std.fs.path.join(alloc, &.{ h, text[2..] });
+    }
+    return alloc.dupe(u8, text);
+}
+
+fn expandHome(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    const home = client.homeDir(alloc);
+    defer if (home) |h| alloc.free(h);
+    return expandHomeWith(alloc, home, text);
 }
 
 const PathKind = enum { file, dir, missing, other };
@@ -111,6 +119,1188 @@ fn qrDisplayWidth(text: []const u8) u16 {
 }
 
 // ===========================================================================
+// Jobs: silent background operations
+// ===========================================================================
+
+const JobKind = enum { login, create1, create2, refresh, upload, download, delete, delete_account, share, share_list, share_revoke };
+
+fn jobLabel(kind: JobKind) []const u8 {
+    return switch (kind) {
+        .login => "Logging in",
+        .create1 => "Creating account",
+        .create2 => "Verifying OTP",
+        .refresh => "Refreshing files",
+        .upload => "Uploading",
+        .download => "Downloading",
+        .delete => "Deleting",
+        .delete_account => "Deleting account",
+        .share => "Sharing",
+        .share_list => "Loading shares",
+        .share_revoke => "Revoking share",
+    };
+}
+
+/// Errors with phrasing better than the generic friendly names.
+const OpError = error{
+    DuplicateOrStorage,
+    ServerRejected,
+    NoSuchFile,
+    AccountDeleted,
+    SharedReadOnly,
+    LegacySharedFile,
+};
+
+fn opErrorText(e: anyerror) ?[]const u8 {
+    if (e == error.DuplicateOrStorage) {
+        return "Server rejected the upload (not enough storage space, or a file with that name already exists on the server).";
+    }
+    if (e == error.ServerRejected) return "Server rejected the request.";
+    if (e == error.NoSuchFile) return "The server has no file with that name.";
+    if (e == error.AccountDeleted) {
+        return "OTP verification failed. No account was created; start again with a new signup.";
+    }
+    if (e == error.SharedReadOnly) {
+        return "That file is shared with you read-only; only its owner can change its contents.";
+    }
+    if (e == error.LegacySharedFile) {
+        return "That file was uploaded by an older jcloud client and cannot be safely overwritten. Ask its owner to delete and re-upload it before writing.";
+    }
+    return null;
+}
+
+const FileEntry = struct {
+    /// Decrypted (plaintext) name, or the encrypted name when it
+    /// could not be decrypted (e.g. wrong master key). For shared
+    /// files this is the name sealed for us by the owner.
+    plain: []const u8,
+    /// Encrypted server-side blob name.
+    server_name: []const u8,
+    size: ?u64 = null,
+    /// Owning account's username for a file shared TO us; empty
+    /// (static) for our own files.
+    owner: []const u8 = &.{},
+    /// True when this file belongs to another account.
+    shared: bool = false,
+    /// The grant TO us (meaningful only when `shared`).
+    grant_write_access: bool = false,
+    grant_expires_at_s: i64 = 0,
+};
+
+fn freeFiles(alloc: std.mem.Allocator, files: []FileEntry) void {
+    for (files) |*f| {
+        alloc.free(f.plain);
+        alloc.free(f.server_name);
+        if (f.owner.len > 0) alloc.free(f.owner);
+    }
+    alloc.free(files);
+}
+
+const JobParams = struct {
+    kind: JobKind,
+    username: []const u8 = "",
+    otp: []const u8 = "",
+    /// Upload: expanded absolute local path. Download: expanded
+    /// absolute destination path.
+    local_path: []const u8 = "",
+    /// Upload: remote name ("" = use the local basename).
+    remote_name: []const u8 = "",
+    /// Download/delete: encrypted server-side name.
+    server_name: []const u8 = "",
+    /// Download/delete: plaintext name, for messages.
+    plain_name: []const u8 = "",
+    pending_master: [client.MasterKey]u8 = undefined,
+    has_pending_master: bool = false,
+    manual: bool = false,
+    /// Share jobs: the recipient (share) / grantee (revoke) account.
+    share_account: []const u8 = "",
+    share_write_access: bool = false,
+    share_expires_at_s: i64 = 0,
+};
+
+fn freeParams(alloc: std.mem.Allocator, p: JobParams) void {
+    alloc.free(p.username);
+    alloc.free(p.otp);
+    alloc.free(p.local_path);
+    alloc.free(p.remote_name);
+    alloc.free(p.server_name);
+    alloc.free(p.plain_name);
+    alloc.free(p.share_account);
+    if (p.has_pending_master) {
+        var copy = p;
+        std.crypto.secureZero(u8, @volatileCast(copy.pending_master[0..]));
+    }
+}
+
+const JobResult = struct {
+    kind: JobKind,
+    ok: bool = false,
+    err: ?anyerror = null,
+    message: []const u8 = "",
+    username: []const u8 = "",
+    tier: u32 = 0,
+    usage: u64 = 0,
+    limit: u64 = 0,
+    files: []FileEntry = &.{},
+    /// create1: freshly generated master key (kept in memory only
+    /// until the OTP check passes).
+    pending_master: [client.MasterKey]u8 = undefined,
+    has_pending_master: bool = false,
+    create_account_deleted: bool = false,
+    otp_secret_b58: []const u8 = "",
+    otp_id: []const u8 = "",
+    master_b58: []const u8 = "",
+    uploaded_remote: []const u8 = "",
+    uploaded_size: u64 = 0,
+    downloaded_path: []const u8 = "",
+    plain_name: []const u8 = "",
+    /// refresh: the user pressed 'r' (show a confirmation message).
+    manual: bool = false,
+    /// share_list: grants for the file on the share screen.
+    shares: []client.ShareEntry = &.{},
+};
+
+fn freeResult(alloc: std.mem.Allocator, r: *JobResult) void {
+    alloc.free(r.message);
+    alloc.free(r.username);
+    freeFiles(alloc, r.files);
+    alloc.free(r.otp_secret_b58);
+    alloc.free(r.otp_id);
+    alloc.free(r.master_b58);
+    alloc.free(r.uploaded_remote);
+    alloc.free(r.downloaded_path);
+    alloc.free(r.plain_name);
+    client.freeShareEntries(alloc, r.shares);
+    const had_pending = r.has_pending_master;
+    const kind = r.kind;
+    if (had_pending) {
+        std.crypto.secureZero(u8, @volatileCast(r.pending_master[0..]));
+    }
+    r.* = .{ .kind = kind };
+}
+
+fn freeUpdateOutcome(alloc: std.mem.Allocator, out: *UpdateOutcome) void {
+    if (out.release) |*r| r.deinit(alloc);
+    if (out.err_msg) |m| alloc.free(m);
+    const kind = out.kind;
+    out.* = .{ .kind = kind };
+}
+
+fn errResult(alloc: std.mem.Allocator, kind: JobKind, ctx: []const u8, e: anyerror) JobResult {
+    const msg: []const u8 = if (opErrorText(e)) |t|
+        (alloc.dupe(u8, t) catch "")
+    else
+        (std.fmt.allocPrint(alloc, "{s}: {s}", .{ ctx, client.friendlyErrorName(e) }) catch "");
+    return .{ .kind = kind, .ok = false, .err = e, .message = msg };
+}
+
+// -- queued-at-capacity handling (core request helper) --------------
+
+fn waitForSlot(state: *State, conn: *client.ClientConn) !void {
+    var waited: u32 = 0;
+    while (waited < 120) : (waited += 1) {
+        state.prog_total.store(120, .release);
+        state.prog_done.store(waited, .release);
+        state.io.sleep(.fromMilliseconds(500), .awake) catch {};
+        try client.sendPacket(conn, state.alloc, .queue_ping, &.{});
+        const resp = try client.recvPacket(conn, state.alloc, state.io, client.READ_TIMEOUT_MS);
+        defer state.alloc.free(resp.rawData);
+        if (resp.kind == .success) return;
+        if (resp.kind == .queued) continue;
+        return error.Protocol;
+    }
+    return error.ReadTimeout;
+}
+
+/// Send a one-shot request and read its response, transparently
+/// waiting out a `queued` (at-capacity) reply and re-sending, exactly
+/// like the core request helper.
+fn requestResponse(state: *State, conn: *client.ClientConn, kind: jp.Kind, payload: []const u8) !jp.Packet {
+    try client.sendPacket(conn, state.alloc, kind, payload);
+    var resp = try client.recvPacket(conn, state.alloc, state.io, client.READ_TIMEOUT_MS);
+    while (resp.kind == .queued) {
+        state.alloc.free(resp.rawData);
+        try waitForSlot(state, conn);
+        try client.sendPacket(conn, state.alloc, kind, payload);
+        resp = try client.recvPacket(conn, state.alloc, state.io, client.READ_TIMEOUT_MS);
+    }
+    return resp;
+}
+
+// -- individual operations (all silent; progress via state atomics) -
+
+fn doLogin(state: *State, p: JobParams) JobResult {
+    const alloc = state.alloc;
+    const io = state.io;
+    const conn = client.ensureConnectedSilent(io, alloc) catch |e| {
+        return errResult(alloc, .login, "Could not connect to the server", e);
+    };
+    const payload = std.fmt.allocPrint(alloc, "{s}\n{s}", .{ p.username, p.otp }) catch |e| {
+        return errResult(alloc, .login, "Login failed", e);
+    };
+    defer alloc.free(payload);
+    client.sendPacket(conn, alloc, .login, payload) catch |e| {
+        return errResult(alloc, .login, "Login failed", e);
+    };
+    const resp = client.recvPacket(conn, alloc, io, client.READ_TIMEOUT_MS) catch |e| {
+        return errResult(alloc, .login, "Login failed", e);
+    };
+    defer alloc.free(resp.rawData);
+    switch (resp.kind) {
+        .success => {
+            const tier = client.applyAuthSuccessPayload(resp.rawData);
+            // Publish the share public key derived from the master
+            // key so other accounts can share files TO this one
+            // (best-effort: login success does not depend on it, and
+            // it is skipped on legacy servers without sharing).
+            client.publishShareKeyBestEffort(conn, alloc, io);
+            return .{
+                .kind = .login,
+                .ok = true,
+                .tier = tier,
+                .username = alloc.dupe(u8, p.username) catch "",
+            };
+        },
+        .failure => {
+            return .{
+                .kind = .login,
+                .ok = false,
+                .message = alloc.dupe(u8, "Login failed: incorrect username or OTP code.") catch "",
+            };
+        },
+        .account_locked => {
+            return .{
+                .kind = .login,
+                .ok = false,
+                .message = alloc.dupe(u8, "This account is locked by admin. Contact the administrator.") catch "",
+            };
+        },
+        .otp_timeout => {
+            var mins: u64 = 0;
+            if (resp.rawData.len >= 8) {
+                const rem_ms = std.mem.readInt(u64, resp.rawData[0..8], .little);
+                mins = (rem_ms + 59_999) / 60_000;
+            }
+            return .{
+                .kind = .login,
+                .ok = false,
+                .message = std.fmt.allocPrint(alloc, "Login refused: too many failed OTP attempts. Try again in ~{d} min.", .{mins}) catch "",
+            };
+        },
+        else => return errResult(alloc, .login, "Login failed", error.Protocol),
+    }
+}
+
+fn doCreate1(state: *State, p: JobParams) JobResult {
+    const alloc = state.alloc;
+    const io = state.io;
+    const conn = client.ensureConnectedSilent(io, alloc) catch |e| {
+        return errResult(alloc, .create1, "Could not connect to the server", e);
+    };
+
+    var master_key: [client.MasterKey]u8 = undefined;
+    io.randomSecure(&master_key) catch |e| {
+        return errResult(alloc, .create1, "Create account failed", e);
+    };
+    defer std.crypto.secureZero(u8, @volatileCast(master_key[0..]));
+
+    // Pre-flight: is the username free? If not, stop here — no
+    // secret is issued and the user does not continue.
+    {
+        const resp = requestResponse(state, conn, .username_check, p.username) catch |e| {
+            return errResult(alloc, .create1, "Create account failed", e);
+        };
+        defer alloc.free(resp.rawData);
+        if (resp.kind == .failure) {
+            return .{
+                .kind = .create1,
+                .ok = false,
+                .message = std.fmt.allocPrint(alloc, "Username '{s}' is already taken. Pick another name.", .{p.username}) catch "",
+            };
+        }
+        if (resp.kind != .success) return errResult(alloc, .create1, "Create account failed", error.Protocol);
+    }
+
+    // Ask the server to issue the OTP secret. Still no account:
+    // the server remembers it on this connection; create_account
+    // is only sent after the code is filled in.
+    client.sendPacket(conn, alloc, .signup_secret, p.username) catch |e| {
+        return errResult(alloc, .create1, "Create account failed", e);
+    };
+
+    var secret_b58: []const u8 = "";
+    {
+        var resp = client.recvPacket(conn, alloc, io, client.READ_TIMEOUT_MS) catch |e| {
+            return errResult(alloc, .create1, "Create account failed", e);
+        };
+        defer alloc.free(resp.rawData);
+        if (resp.kind == .failure) {
+            return .{
+                .kind = .create1,
+                .ok = false,
+                .message = alloc.dupe(u8, "Create account failed: that username may have just been taken, or the server rejected it.") catch "",
+            };
+        }
+        if (resp.kind != .totp_secret) return errResult(alloc, .create1, "Create account failed", error.Protocol);
+        // Base58 secret (a trailing `\nid` is tolerated for shape
+        // compatibility, but the deferred secret has no account yet).
+        var shown = resp.rawData;
+        if (std.mem.lastIndexOfScalar(u8, resp.rawData, '\n')) |nl| {
+            shown = resp.rawData[0..nl];
+        }
+        secret_b58 = alloc.dupe(u8, shown) catch "";
+    }
+
+    return .{
+        .kind = .create1,
+        .ok = true,
+        .username = alloc.dupe(u8, p.username) catch "",
+        .pending_master = master_key,
+        .has_pending_master = true,
+        .otp_secret_b58 = secret_b58,
+    };
+}
+
+fn doCreate2(state: *State, p: JobParams) JobResult {
+    const alloc = state.alloc;
+    const io = state.io;
+    var res: JobResult = .{ .kind = .create2 };
+    res.pending_master = p.pending_master;
+    res.has_pending_master = p.has_pending_master;
+    res.username = alloc.dupe(u8, p.username) catch "";
+
+    const conn = client.ensureConnectedSilent(io, alloc) catch |e| {
+        res.err = e;
+        res.message = std.fmt.allocPrint(alloc, "Verification failed: {s}", .{client.friendlyErrorName(e)}) catch "";
+        return res;
+    };
+    // The create_account command is sent only now that the OTP code
+    // has been filled in: payload `username\n<code>`. The server
+    // verifies the code against the in-memory signup secret and only
+    // persists the account if it matches.
+    const payload = std.fmt.allocPrint(alloc, "{s}\n{s}", .{ p.username, p.otp }) catch |e| {
+        res.err = e;
+        res.message = std.fmt.allocPrint(alloc, "Verification failed: {s}", .{client.friendlyErrorName(e)}) catch "";
+        return res;
+    };
+    defer alloc.free(payload);
+    client.sendPacket(conn, alloc, .create_account, payload) catch |e| {
+        res.err = e;
+        res.message = std.fmt.allocPrint(alloc, "Verification failed: {s}", .{client.friendlyErrorName(e)}) catch "";
+        return res;
+    };
+    const resp = client.recvPacket(conn, alloc, io, client.READ_TIMEOUT_MS) catch |e| {
+        res.err = e;
+        res.message = std.fmt.allocPrint(alloc, "Verification failed: {s}", .{client.friendlyErrorName(e)}) catch "";
+        return res;
+    };
+    defer alloc.free(resp.rawData);
+
+    switch (resp.kind) {
+        .success => {
+            res.tier = client.applyAuthSuccessPayload(resp.rawData);
+            client.persistMasterKey(io, alloc, p.pending_master) catch |e| {
+                res.err = e;
+                res.message = std.fmt.allocPrint(alloc, "Account created, but saving the master key on this device failed: {s}", .{client.friendlyErrorName(e)}) catch "";
+                return res;
+            };
+            // Publish the new account's share public key (best-effort,
+            // skipped on legacy servers without sharing).
+            client.publishShareKeyBestEffort(conn, alloc, io);
+            res.ok = true;
+            res.has_pending_master = false;
+            std.crypto.secureZero(u8, @volatileCast(res.pending_master[0..]));
+            res.master_b58 = jp.base58Encode(alloc, &p.pending_master) catch "";
+            return res;
+        },
+        .failure, .otp_timeout => {
+            // Wrong code (or no signup secret): no account was
+            // created and nothing was written to the server DB.
+            // Nothing was saved on this device either (the in-memory
+            // master key was never persisted).
+            res.err = error.AccountDeleted;
+            res.create_account_deleted = true;
+            res.has_pending_master = false;
+            std.crypto.secureZero(u8, @volatileCast(res.pending_master[0..]));
+            res.message = alloc.dupe(u8, "OTP verification failed. No account was created — sign up again to retry.") catch "";
+            return res;
+        },
+        else => {
+            res.err = error.Protocol;
+            res.message = alloc.dupe(u8, "Verification failed: unexpected server response.") catch "";
+            return res;
+        },
+    }
+}
+
+fn fileLessThan(_: void, a: FileEntry, b: FileEntry) bool {
+    const ord = std.mem.order(u8, a.plain, b.plain);
+    if (ord != .eq) return ord == .lt;
+    return std.mem.order(u8, a.server_name, b.server_name) == .lt;
+}
+
+fn doRefresh(state: *State, p: JobParams) JobResult {
+    const alloc = state.alloc;
+    const io = state.io;
+    const conn = client.ensureConnectedSilent(io, alloc) catch |e| {
+        return errResult(alloc, .refresh, "Refresh failed", e);
+    };
+    const master_key = client.masterKey() catch |e| {
+        return errResult(alloc, .refresh, "Refresh failed", e);
+    };
+
+    var res: JobResult = .{ .kind = .refresh, .ok = true, .manual = p.manual };
+
+    // Tier / usage / limit.
+    {
+        var resp = requestResponse(state, conn, .tier_info, &.{}) catch |e| {
+            return errResult(alloc, .refresh, "Refresh failed", e);
+        };
+        defer alloc.free(resp.rawData);
+        if (resp.kind != .success) return errResult(alloc, .refresh, "Refresh failed", error.Protocol);
+        if (resp.rawData.len < 20) return errResult(alloc, .refresh, "Refresh failed", error.Protocol);
+        res.tier = std.mem.readInt(u32, resp.rawData[0..4], .little);
+        res.usage = std.mem.readInt(u64, resp.rawData[4..12], .little);
+        res.limit = std.mem.readInt(u64, resp.rawData[12..20], .little);
+    }
+
+    // File list (encrypted names -> decrypted locally).
+    var entries = std.ArrayList(FileEntry).empty;
+    // Frees whatever is still in the list at exit; after
+    // toOwnedSlice below the list is empty (ownership moved out).
+    defer {
+        for (entries.items) |f| {
+            alloc.free(f.plain);
+            alloc.free(f.server_name);
+        }
+        entries.deinit(alloc);
+    }
+    {
+        const resp = requestResponse(state, conn, .list, &.{}) catch |e| {
+            return errResult(alloc, .refresh, "Refresh failed", e);
+        };
+        defer alloc.free(resp.rawData);
+        if (resp.kind != .list_response) return errResult(alloc, .refresh, "Refresh failed", error.Protocol);
+        var it = std.mem.splitScalar(u8, resp.rawData, '\n');
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            const parsed = jp.ListEntry.parse(line) orelse continue;
+            const server_owned = alloc.dupe(u8, parsed.server_name) catch continue;
+            // Encrypted names are stored in the global names map; a
+            // shared placeholder has none (its plaintext name is
+            // filled in from share_shared_list below), and legacy
+            // single-field lines fall back to the raw line.
+            const enc_name = if (parsed.encrypted_name.len > 0)
+                parsed.encrypted_name
+            else
+                parsed.server_name;
+            const plain_owned: []const u8 = blk: {
+                if (client.Blob.getBlobName(alloc, master_key, enc_name)) |pt| {
+                    break :blk pt;
+                } else |_| {
+                    break :blk alloc.dupe(u8, enc_name) catch {
+                        alloc.free(server_owned);
+                        continue;
+                    };
+                }
+            };
+            entries.append(alloc, .{ .plain = plain_owned, .server_name = server_owned }) catch {
+                alloc.free(plain_owned);
+                alloc.free(server_owned);
+                continue;
+            };
+        }
+    }
+    // Files shared TO me: unwrap the plaintext name sealed for my
+    // share key so shared files list under their real names.
+    {
+        const shared_entries: []client.ShareEntry = client.fetchSharedList(conn, alloc, io) catch &.{};
+        defer client.freeShareEntries(alloc, shared_entries);
+        for (shared_entries) |se| {
+            // Shared files also appear in `list` under their opaque
+            // server names, so the `list` pass above has already
+            // added a placeholder row for them. Replace that row
+            // once the sealed plaintext name unwraps instead of
+            // skipping it (which left the long server id showing).
+            var plain_owned: []u8 = alloc.dupe(u8, se.server_name) catch continue;
+            var owner_owned: []const u8 = &.{};
+            if (client.materialFromEntry(conn, alloc, io, se)) |mat| {
+                var m = mat;
+                alloc.free(plain_owned);
+                plain_owned = m.plain_name;
+                m.plain_name = &.{};
+                owner_owned = alloc.dupe(u8, se.other) catch &.{};
+                client.freeSharedMaterial(alloc, &m);
+            }
+            var existing_idx: ?usize = null;
+            for (entries.items, 0..) |own, i| {
+                if (std.mem.eql(u8, own.server_name, se.server_name)) {
+                    existing_idx = i;
+                    break;
+                }
+            }
+            if (existing_idx) |idx| {
+                const own = &entries.items[idx];
+                alloc.free(own.plain);
+                if (own.owner.len > 0) alloc.free(own.owner);
+                own.plain = plain_owned;
+                own.owner = owner_owned;
+                own.shared = true;
+                own.grant_write_access = se.grant.write_access;
+                own.grant_expires_at_s = se.grant.expires_at_s;
+                continue;
+            }
+            const server_owned = alloc.dupe(u8, se.server_name) catch {
+                alloc.free(plain_owned);
+                if (owner_owned.len > 0) alloc.free(owner_owned);
+                continue;
+            };
+            entries.append(alloc, .{
+                .plain = plain_owned,
+                .server_name = server_owned,
+                .owner = owner_owned,
+                .shared = true,
+                .grant_write_access = se.grant.write_access,
+                .grant_expires_at_s = se.grant.expires_at_s,
+            }) catch {
+                alloc.free(plain_owned);
+                alloc.free(server_owned);
+                if (owner_owned.len > 0) alloc.free(owner_owned);
+                continue;
+            };
+        }
+    }
+    const owned = entries.toOwnedSlice(alloc) catch |e| {
+        return errResult(alloc, .refresh, "Refresh failed", e);
+    };
+    std.mem.sort(FileEntry, owned, {}, fileLessThan);
+    res.files = owned;
+
+    // Sizes (best effort per file; a refusal just leaves "…").
+    state.prog_total.store(@intCast(owned.len), .release);
+    state.prog_done.store(0, .release);
+    for (owned, 0..) |*entry, i| {
+        if (requestResponse(state, conn, .get_size, entry.server_name)) |resp| {
+            defer alloc.free(resp.rawData);
+            if (resp.kind == .get_size_response and resp.rawData.len == 8) {
+                entry.size = std.mem.readInt(u64, resp.rawData[0..8], .little);
+            }
+        } else |e| {
+            if (client.isConnectionError(e)) {
+                var bad = errResult(alloc, .refresh, "Refresh failed", e);
+                freeFiles(alloc, res.files);
+                bad.files = &.{};
+                return bad;
+            }
+        }
+        state.prog_done.store(@intCast(i + 1), .release);
+    }
+    state.prog_total.store(0, .release);
+    state.prog_done.store(0, .release);
+    return res;
+}
+
+fn uploadInner(state: *State, p: JobParams) !struct { remote: []const u8, size: u64 } {
+    const alloc = state.alloc;
+    const io = state.io;
+
+    if (!client.session_mfa) return error.NotAuthed;
+
+    var file = try std.Io.Dir.openFileAbsolute(io, p.local_path, .{});
+    defer file.close(io);
+    const plain_size: u64 = (try file.stat(io)).size;
+    if (plain_size > std.math.maxInt(u64) - jp.FILE_OVERHEAD) return error.FileTooLarge;
+
+    const master_key = try client.masterKey();
+    const data_name: []const u8 = if (p.remote_name.len > 0)
+        p.remote_name
+    else
+        std.fs.path.basename(p.local_path);
+    if (!jvalidate.blobName(data_name)) return error.InvalidName;
+
+    // Shared-write replace (see the upload path): a writable share is
+    // plaintext on the server, so upload the new bytes as-is to the
+    // owner's manifest entry. The free-tier check applies only to
+    // own uploads.
+    const conn = try client.ensureConnectedSilent(io, alloc);
+    var shared_mat: ?client.SharedMaterial = client.findSharedByPlainName(conn, alloc, io, data_name) catch null;
+    defer if (shared_mat) |*m| client.freeSharedMaterial(alloc, m);
+    if (shared_mat) |*m| {
+        if (!m.grant.allowsWrite(client.nowSeconds(io))) return error.SharedReadOnly;
+        state.prog_total.store(plain_size, .release);
+        state.prog_done.store(0, .release);
+        client.uploadPlainFileToServer(conn, alloc, io, p.local_path, plain_size, m.server_name) catch |e| {
+            state.prog_total.store(0, .release);
+            state.prog_done.store(0, .release);
+            return e;
+        };
+        state.prog_total.store(0, .release);
+        state.prog_done.store(0, .release);
+        const shared_sidecar = try std.mem.concat(alloc, u8, &.{ p.local_path, ".jcloud-name" });
+        defer alloc.free(shared_sidecar);
+        client.Blob.writeFileAbsolute(io, shared_sidecar, m.server_name) catch {};
+        return .{ .remote = try alloc.dupe(u8, data_name), .size = plain_size };
+    }
+    if (client.user_tier == 0) return error.ServerRejected;
+
+    var file_id: [jp.FILE_KEY_LEN]u8 = undefined;
+    try io.randomSecure(&file_id);
+    defer std.crypto.secureZero(u8, @volatileCast(file_id[0..]));
+    var file_nonce: [jp.FILE_NONCE_LEN]u8 = undefined;
+    try io.randomSecure(&file_nonce);
+    defer std.crypto.secureZero(u8, @volatileCast(file_nonce[0..]));
+
+    const encrypted_name = try client.Blob.makeEncryptedName(alloc, master_key, data_name);
+    defer alloc.free(encrypted_name);
+
+    // Match an existing own file by its deterministic encrypted name
+    // (the visible server name is a random id now). This finds an own
+    // plaintext file to replace in place without duplicating, and
+    // reproduces the old duplicate-name rejection for encrypted files.
+    var existing_server_name: ?[]u8 = null;
+    defer if (existing_server_name) |s| alloc.free(s);
+    {
+        const listed = try client.fetchFileList(conn, alloc, io);
+        defer client.freeListedFiles(alloc, listed);
+        for (listed) |entry| {
+            if (entry.encrypted_name.len == 0) continue;
+            if (std.mem.eql(u8, entry.encrypted_name, encrypted_name)) {
+                existing_server_name = try alloc.dupe(u8, entry.server_name);
+                break;
+            }
+        }
+    }
+    // Owner updating a currently shared (or plaintext) file: replace
+    // its bytes in place, preserving every live grant.
+    if (existing_server_name) |sid| {
+        if (!(try client.isOwnPlaintextFile(conn, alloc, io, sid))) {
+            return error.DuplicateOrStorage;
+        }
+        state.prog_total.store(plain_size, .release);
+        state.prog_done.store(0, .release);
+        client.uploadPlainFileToServer(conn, alloc, io, p.local_path, plain_size, sid) catch |e| {
+            state.prog_total.store(0, .release);
+            state.prog_done.store(0, .release);
+            return e;
+        };
+        state.prog_total.store(0, .release);
+        state.prog_done.store(0, .release);
+        const own_sidecar = try std.mem.concat(alloc, u8, &.{ p.local_path, ".jcloud-name" });
+        defer alloc.free(own_sidecar);
+        client.Blob.writeFileAbsolute(io, own_sidecar, sid) catch {};
+        return .{ .remote = try alloc.dupe(u8, data_name), .size = plain_size };
+    }
+
+    var encryptor = jp.FileEncryptor.init(master_key, file_id, file_nonce);
+    const encrypted_len: u64 = plain_size + jp.FILE_OVERHEAD;
+    const packet_size = try client.Blob.optimalPacketSize(alloc, @intCast(encrypted_len));
+
+    const server_name = try client.Blob.makeServerName(alloc, io);
+    defer alloc.free(server_name);
+    const header = try jp.encodeUploadHeader(alloc, encrypted_len, @intCast(packet_size), server_name, encrypted_name);
+    defer alloc.free(header);
+
+    // Phase 1: storage/duplicate check before any data is sent.
+    try client.sendPacket(conn, alloc, .send_data, header);
+    var resp = try client.recvPacket(conn, alloc, io, client.READ_TIMEOUT_MS);
+    while (resp.kind == .queued) {
+        alloc.free(resp.rawData);
+        try waitForSlot(state, conn);
+        try client.sendPacket(conn, alloc, .send_data, header);
+        resp = try client.recvPacket(conn, alloc, io, client.READ_TIMEOUT_MS);
+    }
+    defer alloc.free(resp.rawData);
+    if (resp.kind == .failure) return error.DuplicateOrStorage;
+    if (resp.kind != .success) return error.Protocol;
+
+    // Phase 2: stream header || ciphertext || tag, packet by packet.
+    const plain_buf = try alloc.alloc(u8, packet_size);
+    defer {
+        std.crypto.secureZero(u8, @volatileCast(plain_buf));
+        alloc.free(plain_buf);
+    }
+    const ct_buf = try alloc.alloc(u8, packet_size + 16);
+    defer {
+        std.crypto.secureZero(u8, @volatileCast(ct_buf));
+        alloc.free(ct_buf);
+    }
+    const pkt_buf = try alloc.alloc(u8, packet_size);
+    defer alloc.free(pkt_buf);
+    var packetizer = client.Packetizer{ .buf = pkt_buf };
+    try packetizer.push(conn, alloc, &encryptor.header);
+
+    state.prog_total.store(plain_size, .release);
+    state.prog_done.store(0, .release);
+    var offset: u64 = 0;
+    while (offset < plain_size) {
+        const want: usize = @intCast(@min(@as(u64, @intCast(packet_size)), plain_size - offset));
+        const n = try file.readPositionalAll(io, plain_buf[0..want], offset);
+        if (n == 0) return error.FileChangedDuringTransfer;
+        const ct_n = encryptor.encrypt(ct_buf, plain_buf[0..n]);
+        try packetizer.push(conn, alloc, ct_buf[0..ct_n]);
+        offset += n;
+        state.prog_done.store(offset, .release);
+    }
+    var tag: [jp.FILE_TAG_LEN]u8 = undefined;
+    var tail_buf: [jp.FILE_TAG_LEN]u8 = undefined;
+    const tail_n = encryptor.finish(&tail_buf, &tag);
+    try packetizer.push(conn, alloc, tail_buf[0..tail_n]);
+    try packetizer.push(conn, alloc, &tag);
+    try packetizer.flush(conn, alloc);
+    state.prog_total.store(0, .release);
+    state.prog_done.store(0, .release);
+
+    const done = try client.recvPacket(conn, alloc, io, client.READ_TIMEOUT_MS);
+    defer alloc.free(done.rawData);
+    if (done.kind == .failure) return error.ServerRejected;
+    if (done.kind != .success) return error.Protocol;
+
+    // Sidecar: remember the server id.
+    const sidecar = try std.mem.concat(alloc, u8, &.{ p.local_path, ".jcloud-name" });
+    defer alloc.free(sidecar);
+    client.Blob.writeFileAbsolute(io, sidecar, server_name) catch {};
+
+    return .{ .remote = try alloc.dupe(u8, data_name), .size = plain_size };
+}
+
+fn doUpload(state: *State, p: JobParams) JobResult {
+    const up = uploadInner(state, p) catch |e| {
+        return errResult(state.alloc, .upload, "Upload failed", e);
+    };
+    return .{
+        .kind = .upload,
+        .ok = true,
+        .uploaded_remote = up.remote,
+        .uploaded_size = up.size,
+    };
+}
+
+fn downloadInner(state: *State, p: JobParams) !void {
+    const alloc = state.alloc;
+    const io = state.io;
+
+    if (!client.session_mfa) return error.NotAuthed;
+
+    const master_key = try client.masterKey();
+    const packet_size = try client.Blob.optimalPacketSize(alloc, std.math.maxInt(u32));
+
+    const req = try alloc.alloc(u8, 4 + 1 + p.server_name.len);
+    defer alloc.free(req);
+    std.mem.writeInt(u32, req[0..4], @intCast(packet_size), .little);
+    req[4] = '\n';
+    @memcpy(req[5..], p.server_name);
+
+    const conn = try client.ensureConnectedSilent(io, alloc);
+
+    try client.sendPacket(conn, alloc, .req_data, req);
+    var first = try client.recvPacket(conn, alloc, io, client.READ_TIMEOUT_MS);
+    while (first.kind == .queued) {
+        alloc.free(first.rawData);
+        try waitForSlot(state, conn);
+        try client.sendPacket(conn, alloc, .req_data, req);
+        first = try client.recvPacket(conn, alloc, io, client.READ_TIMEOUT_MS);
+    }
+    defer alloc.free(first.rawData);
+    // `first` may already be data_plain/data_size/data/success/failure;
+    // hand it to the receive loop by processing it as the first chunk.
+    if (first.kind == .failure) return error.NoSuchFile;
+    if (first.kind != .data_plain and first.kind != .data_size and
+        first.kind != .data and first.kind != .success)
+    {
+        return error.Protocol;
+    }
+
+    // Create the destination directory if needed (friendly default
+    // is ~/Downloads/<name>), then stream to a temp file next to it.
+    if (std.fs.path.dirname(p.local_path)) |parent| {
+        std.Io.Dir.cwd().createDirPath(io, parent) catch {};
+    }
+    var rnd: [8]u8 = undefined;
+    try io.randomSecure(&rnd);
+    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.jcloud-part-{x}", .{ p.local_path, rnd });
+    defer alloc.free(tmp_path);
+
+    var tmp_file = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true });
+    var tmp_open = true;
+    errdefer {
+        if (tmp_open) tmp_file.close(io);
+        std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
+    }
+    const wbuf = try alloc.alloc(u8, 32 * 1024);
+    defer alloc.free(wbuf);
+    var writer = tmp_file.writer(io, wbuf);
+
+    var dec_out = try alloc.alloc(u8, packet_size + 64);
+    defer {
+        std.crypto.secureZero(u8, @volatileCast(dec_out));
+        alloc.free(dec_out);
+    }
+
+    var header_buf: [jp.FILE_HEADER_LEN]u8 = undefined;
+    var header_len: usize = 0;
+    var decryptor: ?jp.FileDecryptor = null;
+    var plain = false;
+    var announced_total: ?u64 = null;
+    var received_bytes: u64 = 0;
+
+    var resp = first;
+    var first_pending = true;
+    while (true) {
+        // `first`'s buffer is freed by the defer above; buffers from
+        // later recvs are freed explicitly at the end of their
+        // iteration (a defer inside this loop would only run once,
+        // at function exit, with the last packet's buffer).
+        var owned_by_loop = false;
+        if (!first_pending) {
+            resp = try client.recvPacket(conn, alloc, io, client.READ_TIMEOUT_MS);
+            owned_by_loop = true;
+        }
+        first_pending = false;
+        if (resp.kind == .success) {
+            if (owned_by_loop) alloc.free(resp.rawData);
+            break;
+        }
+        if (resp.kind == .failure) {
+            if (owned_by_loop) alloc.free(resp.rawData);
+            return error.NoSuchFile;
+        }
+        if (resp.kind == .data_plain) {
+            if (plain or received_bytes > 0 or announced_total != null) {
+                if (owned_by_loop) alloc.free(resp.rawData);
+                return error.Protocol;
+            }
+            plain = true;
+            if (owned_by_loop) alloc.free(resp.rawData);
+            continue;
+        }
+        if (resp.kind == .data_size) {
+            if (announced_total != null or received_bytes > 0) {
+                if (owned_by_loop) alloc.free(resp.rawData);
+                return error.Protocol;
+            }
+            if (resp.rawData.len != 8) {
+                if (owned_by_loop) alloc.free(resp.rawData);
+                return error.Protocol;
+            }
+            announced_total = std.mem.readInt(u64, resp.rawData[0..8], .little);
+            state.prog_total.store(announced_total.?, .release);
+            state.prog_done.store(0, .release);
+            if (owned_by_loop) alloc.free(resp.rawData);
+            continue;
+        }
+        if (resp.kind != .data) {
+            if (owned_by_loop) alloc.free(resp.rawData);
+            return error.Protocol;
+        }
+        received_bytes += resp.rawData.len;
+        if (announced_total) |total| {
+            if (received_bytes > total) {
+                if (owned_by_loop) alloc.free(resp.rawData);
+                return error.Protocol;
+            }
+            state.prog_done.store(received_bytes, .release);
+        }
+
+        if (plain) {
+            // Shared plaintext blob: write bytes exactly as stored.
+            try writer.interface.writeAll(resp.rawData);
+        } else {
+            var chunk: []const u8 = resp.rawData;
+            while (chunk.len > 0) {
+                if (decryptor == null) {
+                    const take = @min(jp.FILE_HEADER_LEN - header_len, chunk.len);
+                    @memcpy(header_buf[header_len..][0..take], chunk[0..take]);
+                    header_len += take;
+                    chunk = chunk[take..];
+                    if (header_len == jp.FILE_HEADER_LEN) {
+                        decryptor = try jp.FileDecryptor.init(master_key, &header_buf);
+                    }
+                } else {
+                    if (chunk.len + 16 > dec_out.len) {
+                        const bigger = try alloc.alloc(u8, chunk.len + 16);
+                        std.crypto.secureZero(u8, @volatileCast(dec_out));
+                        alloc.free(dec_out);
+                        dec_out = bigger;
+                    }
+                    const n = decryptor.?.decrypt(dec_out, chunk);
+                    try writer.interface.writeAll(dec_out[0..n]);
+                    chunk = &.{};
+                }
+            }
+        }
+        if (owned_by_loop) alloc.free(resp.rawData);
+    }
+
+    if (announced_total) |total| {
+        if (received_bytes != total) return error.Protocol;
+    }
+    state.prog_total.store(0, .release);
+    state.prog_done.store(0, .release);
+
+    if (!plain) {
+        var dec = decryptor orelse return error.InvalidCiphertext;
+        const fin_n = try dec.finish(dec_out);
+        try writer.interface.writeAll(dec_out[0..fin_n]);
+    }
+
+    try writer.interface.flush();
+    try tmp_file.sync(io);
+    tmp_file.close(io);
+    tmp_open = false;
+    try std.Io.Dir.renameAbsolute(tmp_path, p.local_path, io);
+}
+
+fn doDownload(state: *State, p: JobParams) JobResult {
+    downloadInner(state, p) catch |e| {
+        return errResult(state.alloc, .download, "Download failed", e);
+    };
+    return .{
+        .kind = .download,
+        .ok = true,
+        .downloaded_path = state.alloc.dupe(u8, p.local_path) catch "",
+        .plain_name = state.alloc.dupe(u8, p.plain_name) catch "",
+    };
+}
+
+fn doDelete(state: *State, p: JobParams) JobResult {
+    const alloc = state.alloc;
+    const conn = client.ensureConnectedSilent(state.io, alloc) catch |e| {
+        return errResult(alloc, .delete, "Delete failed", e);
+    };
+    const resp = requestResponse(state, conn, .rm, p.server_name) catch |e| {
+        return errResult(alloc, .delete, "Delete failed", e);
+    };
+    defer alloc.free(resp.rawData);
+    if (resp.kind == .success) {
+        return .{
+            .kind = .delete,
+            .ok = true,
+            .plain_name = alloc.dupe(u8, p.plain_name) catch "",
+        };
+    }
+    if (resp.kind == .failure) return errResult(alloc, .delete, "Delete failed", error.NoSuchFile);
+    return errResult(alloc, .delete, "Delete failed", error.Protocol);
+}
+
+/// Delete the logged-in account itself. The OTP in `p.otp` is
+/// checked server-side against this account's secrets; the
+/// exact-username typing check happens client-side before this
+/// job is even started. On success the server deletes everything
+/// and closes the connection right after replying.
+fn doDeleteAccount(state: *State, p: JobParams) JobResult {
+    const alloc = state.alloc;
+    const conn = client.ensureConnectedSilent(state.io, alloc) catch |e| {
+        return errResult(alloc, .delete_account, "Delete account failed", e);
+    };
+    const resp = requestResponse(state, conn, .delete_account, p.otp) catch |e| {
+        return errResult(alloc, .delete_account, "Delete account failed", e);
+    };
+    defer alloc.free(resp.rawData);
+    switch (resp.kind) {
+        .success => return .{ .kind = .delete_account, .ok = true },
+        .failure => {
+            return .{
+                .kind = .delete_account,
+                .ok = false,
+                .message = alloc.dupe(u8, "OTP code incorrect; account not deleted.") catch "",
+            };
+        },
+        .otp_timeout => {
+            var mins: u64 = 0;
+            if (resp.rawData.len >= 8) {
+                const rem_ms = std.mem.readInt(u64, resp.rawData[0..8], .little);
+                mins = (rem_ms + 59_999) / 60_000;
+            }
+            return .{
+                .kind = .delete_account,
+                .ok = false,
+                .message = std.fmt.allocPrint(alloc, "Too many failed OTP attempts: try again in ~{d} min. Account not deleted.", .{mins}) catch "",
+            };
+        },
+        else => return errResult(alloc, .delete_account, "Delete account failed", error.Protocol),
+    }
+}
+
+/// Share the selected file (JobParams carries the validated
+/// dialog values): look the recipient up on the server (their
+/// published share key proves the account exists), convert the
+/// file to plaintext if it is still encrypted, seal its plaintext
+/// name for the recipient, and send the grant. If the grant cannot
+/// be created after conversion, the file is re-encrypted again.
+fn doShare(state: *State, p: JobParams) JobResult {
+    const alloc = state.alloc;
+    const io = state.io;
+    const conn = client.ensureConnectedSilent(io, alloc) catch |e| {
+        return errResult(alloc, .share, "Share failed", e);
+    };
+    const master_key = client.masterKey() catch |e| {
+        return errResult(alloc, .share, "Share failed", e);
+    };
+    const recip_opt = client.fetchSharePublicKey(conn, alloc, io, p.share_account) catch |e| {
+        return errResult(alloc, .share, "Share failed", e);
+    };
+    const recip_key = recip_opt orelse {
+        return .{
+            .kind = .share,
+            .ok = false,
+            .message = std.fmt.allocPrint(alloc, "No account named '{s}' (or it has no share key yet — ask them to log in with an updated client). Nothing was shared.", .{p.share_account}) catch "",
+            .username = alloc.dupe(u8, p.share_account) catch "",
+            .plain_name = alloc.dupe(u8, p.plain_name) catch "",
+        };
+    };
+
+    const file_state = client.fetchFileState(conn, alloc, io, p.server_name) catch |e| {
+        return errResult(alloc, .share, "Share failed", e);
+    };
+    const already_plain = switch (file_state) {
+        .owned_plaintext => true,
+        .owned_encrypted => false,
+        else => {
+            return .{
+                .kind = .share,
+                .ok = false,
+                .message = alloc.dupe(u8, "That file is not yours, so it cannot be shared by you.") catch "",
+                .username = alloc.dupe(u8, p.share_account) catch "",
+                .plain_name = alloc.dupe(u8, p.plain_name) catch "",
+            };
+        },
+    };
+
+    var converted = false;
+    if (!already_plain) {
+        client.convertFileToPlaintext(conn, alloc, io, master_key, p.server_name) catch |e| {
+            return errResult(alloc, .share, "Share failed", e);
+        };
+        converted = true;
+    }
+
+    const wrapped = jp.wrapPlainNameFor(alloc, io, recip_key, p.plain_name) catch |e| {
+        if (converted) client.reencryptFile(conn, alloc, io, master_key, p.server_name) catch {};
+        return errResult(alloc, .share, "Share failed", e);
+    };
+    defer alloc.free(wrapped);
+    const grant = jp.ShareGrant{
+        .write_access = p.share_write_access,
+        .expires_at_s = p.share_expires_at_s,
+        .wrapped = wrapped,
+    };
+    const payload = jp.encodeShareAdd(alloc, grant, p.share_account, p.server_name) catch |e| {
+        if (converted) client.reencryptFile(conn, alloc, io, master_key, p.server_name) catch {};
+        return errResult(alloc, .share, "Share failed", e);
+    };
+    defer alloc.free(payload);
+    const resp = client.shareRequest(conn, alloc, io, .share_add, payload) catch |e| {
+        if (converted) client.reencryptFile(conn, alloc, io, master_key, p.server_name) catch {};
+        return errResult(alloc, .share, "Share failed", e);
+    };
+    defer alloc.free(resp.rawData);
+    if (resp.kind == .failure) {
+        if (converted) client.reencryptFile(conn, alloc, io, master_key, p.server_name) catch {};
+        return .{
+            .kind = .share,
+            .ok = false,
+            .message = alloc.dupe(u8, "The server refused the share (invalid account, or the file is not yours). Nothing was shared.") catch "",
+            .username = alloc.dupe(u8, p.share_account) catch "",
+            .plain_name = alloc.dupe(u8, p.plain_name) catch "",
+        };
+    }
+    if (resp.kind != .success) {
+        if (converted) client.reencryptFile(conn, alloc, io, master_key, p.server_name) catch {};
+        return errResult(alloc, .share, "Share failed", error.Protocol);
+    }
+    return .{
+        .kind = .share,
+        .ok = true,
+        .username = alloc.dupe(u8, p.share_account) catch "",
+        .plain_name = alloc.dupe(u8, p.plain_name) catch "",
+    };
+}
+
+fn doShareList(state: *State, p: JobParams) JobResult {
+    const alloc = state.alloc;
+    const io = state.io;
+    const conn = client.ensureConnectedSilent(io, alloc) catch |e| {
+        return errResult(alloc, .share_list, "Could not load shares", e);
+    };
+    const entries = client.fetchShareList(conn, alloc, io, p.server_name) catch |e| {
+        return errResult(alloc, .share_list, "Could not load shares", e);
+    };
+    return .{ .kind = .share_list, .ok = true, .shares = entries };
+}
+
+fn doShareRevoke(state: *State, p: JobParams) JobResult {
+    const alloc = state.alloc;
+    const io = state.io;
+    const conn = client.ensureConnectedSilent(io, alloc) catch |e| {
+        return errResult(alloc, .share_revoke, "Revoke failed", e);
+    };
+    const payload = std.fmt.allocPrint(alloc, "{s}\n{s}", .{ p.share_account, p.server_name }) catch |e| {
+        return errResult(alloc, .share_revoke, "Revoke failed", e);
+    };
+    defer alloc.free(payload);
+    const resp = client.shareRequest(conn, alloc, io, .share_revoke, payload) catch |e| {
+        return errResult(alloc, .share_revoke, "Revoke failed", e);
+    };
+    defer alloc.free(resp.rawData);
+    if (resp.kind == .failure) {
+        return .{
+            .kind = .share_revoke,
+            .ok = false,
+            .message = std.fmt.allocPrint(alloc, "No share of this file to '{s}' exists.", .{p.share_account}) catch "",
+            .username = alloc.dupe(u8, p.share_account) catch "",
+        };
+    }
+    if (resp.kind != .success) return errResult(alloc, .share_revoke, "Revoke failed", error.Protocol);
+
+    // If that was the last live grant, re-encrypt the file in place
+    // (same manifest name) so it is end-to-end encrypted again.
+    var message: []const u8 = "";
+    if (client.fetchShareList(conn, alloc, io, p.server_name)) |entries| {
+        defer client.freeShareEntries(alloc, entries);
+        var live = false;
+        for (entries) |entry| {
+            if (!entry.grant.expired(client.nowSeconds(io))) {
+                live = true;
+                break;
+            }
+        }
+        if (!live) {
+            if (client.masterKey()) |master_key| {
+                client.reencryptFile(conn, alloc, io, master_key, p.server_name) catch |e| {
+                    message = std.fmt.allocPrint(alloc, "Revoked the share to {s}, but re-encrypting the file failed ({s}); it is still plaintext on the server.", .{ p.share_account, client.friendlyErrorName(e) }) catch "";
+                };
+                if (message.len == 0) {
+                    message = std.fmt.allocPrint(alloc, "Revoked the share to {s}; the file is encrypted end-to-end again.", .{p.share_account}) catch "";
+                }
+            } else |_| {}
+        }
+    } else |_| {
+        message = std.fmt.allocPrint(alloc, "Revoked the share to {s}, but the remaining shares could not be checked; the file may still be plaintext.", .{p.share_account}) catch "";
+    }
+    return .{
+        .kind = .share_revoke,
+        .ok = true,
+        .username = alloc.dupe(u8, p.share_account) catch "",
+        .message = message,
+    };
+}
+
+fn runJob(state: *State, p: JobParams) JobResult {
+    return switch (p.kind) {
+        .login => doLogin(state, p),
+        .create1 => doCreate1(state, p),
+        .create2 => doCreate2(state, p),
+        .refresh => doRefresh(state, p),
+        .upload => doUpload(state, p),
+        .download => doDownload(state, p),
+        .delete => doDelete(state, p),
+        .delete_account => doDeleteAccount(state, p),
+        .share => doShare(state, p),
+        .share_list => doShareList(state, p),
+        .share_revoke => doShareRevoke(state, p),
+    };
+}
+
+// ===========================================================================
 // State
 // ===========================================================================
 
@@ -123,13 +1313,6 @@ const UpdateOutcome = struct {
     release: ?update_mod.Release = null,
     err_msg: ?[]u8 = null,
 };
-
-fn freeUpdateOutcome(alloc: std.mem.Allocator, out: *UpdateOutcome) void {
-    if (out.release) |*r| r.deinit(alloc);
-    if (out.err_msg) |m| alloc.free(m);
-    const kind = out.kind;
-    out.* = .{ .kind = kind };
-}
 const LoginFocus = enum { username, otp, master, show_key, wipe_key };
 const DeleteFocus = enum { user, otp };
 const ShareFocus = enum { account, write_bool, expiry, confirm, shares };
@@ -379,13 +1562,7 @@ const State = struct {
 };
 
 fn workerMain(state: *State) void {
-    var ctx = client.JobContext{
-        .alloc = state.alloc,
-        .io = state.io,
-        .prog_done = &state.prog_done,
-        .prog_total = &state.prog_total,
-    };
-    const res = client.runJob(&ctx, state.params);
+    const res = runJob(state, state.params);
     state.result = res;
     state.job_done.store(true, .release);
 }
@@ -636,30 +1813,30 @@ fn applyResult(state: *State, res: *JobResult) void {
                 state.has_pending_master = res.has_pending_master;
                 state.clearQr();
                 // Build the "save your OTP secret" notice.
-                if (client.buildOtpSetup(state.alloc, res.otp_secret_b58, res.username)) |maybe_setup| {
-                    if (maybe_setup) |setup_value| {
-                        var setup = setup_value;
-                        defer setup.deinit(state.alloc);
-                        // Scannable QR beside the text, rendered by the
-                        // built-in encoder (no external tool needed); the
-                        // secret/URI text always stays.
-                        const qr_art = if (setup.uri.len > 0) captureQr(state.alloc, setup.uri) else null;
-                        if (qr_art) |q| {
-                            state.qr_text = q;
-                            state.qr_width = qrDisplayWidth(q);
-                        }
-                        const qr_hint: []const u8 = if (qr_art != null)
-                            "Scan the QR code with your authenticator app, or copy the secret manually."
-                        else
-                            "Add the secret or otpauth URI above to your authenticator app manually.";
-                        const notice = std.fmt.allocPrint(state.alloc, "Save this OTP secret in your authenticator app (shown once):\n\n{s}\n\notpauth URI:\n{s}\n\n{s}\n\nThen enter the 6-digit code below when you're ready. One chance only: a wrong code creates nothing — sign up again to retry.", .{ setup.base32, setup.uri, qr_hint }) catch "";
-                        defer if (notice.len > 0) state.alloc.free(notice);
-                        state.setNotice(notice);
-                    } else {
-                        state.setNotice("Your OTP secret arrived in an unexpected format. Cancel and start signup again.");
+                if (client.decodeOtpSecret(state.alloc, res.otp_secret_b58)) |raw| {
+                    const b32 = jtotp.base32Encode(state.alloc, &raw) catch "";
+                    defer if (b32.len > 0) state.alloc.free(b32);
+                    const label = std.fmt.allocPrint(state.alloc, "jcloud:{s}", .{res.username}) catch "";
+                    defer if (label.len > 0) state.alloc.free(label);
+                    const uri = jtotp.otpauthUri(state.alloc, .{ .secret = &raw }, label, "jcloud") catch "";
+                    defer if (uri.len > 0) state.alloc.free(uri);
+                    // Scannable QR beside the text, rendered by the
+                    // built-in encoder (no external tool needed); the
+                    // secret/URI text always stays.
+                    const qr_art = if (uri.len > 0) captureQr(state.alloc, uri) else null;
+                    if (qr_art) |q| {
+                        state.qr_text = q;
+                        state.qr_width = qrDisplayWidth(q);
                     }
-                } else |_| {
-                    state.setNotice("Could not prepare OTP setup details. Cancel and start signup again.");
+                    const qr_hint: []const u8 = if (qr_art != null)
+                        "Scan the QR code with your authenticator app, or copy the secret manually."
+                    else
+                        "Add the secret or otpauth URI above to your authenticator app manually.";
+                    const notice = std.fmt.allocPrint(state.alloc, "Save this OTP secret in your authenticator app (shown once):\n\n{s}\n\notpauth URI:\n{s}\n\n{s}\n\nThen enter the 6-digit code below when you're ready. One chance only: a wrong code creates nothing — sign up again to retry.", .{ b32, uri, qr_hint }) catch "";
+                    defer if (notice.len > 0) state.alloc.free(notice);
+                    state.setNotice(notice);
+                } else {
+                    state.setNotice("Your OTP secret arrived in an unexpected format. Cancel and start signup again.");
                 }
                 state.mode = .create;
                 state.create_phase = .code;
@@ -943,12 +2120,12 @@ fn wipeMasterKeyFromLogin(state: *State) void {
 
 fn submitLogin(state: *State) void {
     const username = trim(state.user_input.text());
-    if (!client.validUsername(username)) {
-        state.setMessage(true, "Invalid username (1-{d} chars: letters, digits, '_' or '-').", .{client.MAX_USERNAME_LEN});
+    if (!jvalidate.username(username)) {
+        state.setMessage(true, "Invalid username (1-{d} chars: letters, digits, '_' or '-').", .{jvalidate.MAX_USERNAME_LEN});
         state.login_focus = .username;
         return;
     }
-    const otp_buf = client.normalizeOtp(state.alloc, state.otp_input.text()) catch {
+    const otp_code = client.parseTotpCode(trim(state.otp_input.text())) catch {
         state.setMessage(true, "OTP code must be exactly 6 digits.", .{});
         state.login_focus = .otp;
         return;
@@ -965,7 +2142,6 @@ fn submitLogin(state: *State) void {
             return;
         }
         client.acceptMasterKeyText(state.io, state.alloc, master_text) catch {
-            state.alloc.free(otp_buf);
             state.setMessage(true, "That master key is not valid base58 for a 256-bit key. Check it and try again.", .{});
             state.login_focus = .master;
             return;
@@ -975,6 +2151,10 @@ fn submitLogin(state: *State) void {
         if (state.login_focus == .master) state.login_focus = .otp;
     }
 
+    const otp_buf = std.fmt.allocPrint(state.alloc, "{d:0>6}", .{otp_code}) catch {
+        state.setMessage(true, "Internal error formatting OTP.", .{});
+        return;
+    };
     const user_copy = state.alloc.dupe(u8, username) catch {
         state.alloc.free(otp_buf);
         state.setMessage(true, "Out of memory.", .{});
@@ -1023,8 +2203,8 @@ fn finishCreate(state: *State) void {
 
 fn submitCreate1(state: *State) void {
     const username = trim(state.create_user_input.text());
-    if (!client.validUsername(username)) {
-        state.setMessage(true, "Invalid username (1-{d} chars: letters, digits, '_' or '-').", .{client.MAX_USERNAME_LEN});
+    if (!jvalidate.username(username)) {
+        state.setMessage(true, "Invalid username (1-{d} chars: letters, digits, '_' or '-').", .{jvalidate.MAX_USERNAME_LEN});
         return;
     }
     const user_copy = state.alloc.dupe(u8, username) catch {
@@ -1042,8 +2222,12 @@ fn submitCreate2(state: *State) void {
         state.create_phase = .username;
         return;
     }
-    const otp_buf = client.normalizeOtp(state.alloc, state.create_code_input.text()) catch {
+    const otp_code = client.parseTotpCode(trim(state.create_code_input.text())) catch {
         state.setMessage(true, "That code must be exactly 6 digits — try again (nothing was sent yet).", .{});
+        return;
+    };
+    const otp_buf = std.fmt.allocPrint(state.alloc, "{d:0>6}", .{otp_code}) catch {
+        state.setMessage(true, "Out of memory.", .{});
         return;
     };
     const username = trim(state.create_user_input.text());
@@ -1084,7 +2268,7 @@ fn pickerAvailable(state: *State) bool {
 fn pickerInitialDir(state: *State, text: []const u8) ?[]u8 {
     const trimmed = trim(text);
     if (trimmed.len > 0) {
-        if (client.expandHome(state.alloc, trimmed)) |expanded| {
+        if (expandHome(state.alloc, trimmed)) |expanded| {
             defer state.alloc.free(expanded);
             switch (pathKind(state.io, expanded)) {
                 .dir => return state.alloc.dupe(u8, expanded) catch null,
@@ -1209,7 +2393,7 @@ fn openUpload(state: *State) void {
 }
 
 fn submitUpload(state: *State) void {
-    const expanded = client.expandHome(state.alloc, trim(state.up_path_input.text())) catch {
+    const expanded = expandHome(state.alloc, trim(state.up_path_input.text())) catch {
         state.setMessage(true, "Out of memory.", .{});
         return;
     };
@@ -1225,7 +2409,7 @@ fn submitUpload(state: *State) void {
         return;
     }
     const remote = trim(state.up_name_input.text());
-    if (remote.len > 0 and !client.validBlobName(remote)) {
+    if (remote.len > 0 and !jvalidate.blobName(remote)) {
         state.alloc.free(expanded);
         state.setMessage(true, "Invalid remote name (empty, or contains NUL/CR/LF).", .{});
         state.upload_focus = .remote_name;
@@ -1282,7 +2466,7 @@ fn submitDownload(state: *State) void {
         state.mode = .files;
         return;
     };
-    const expanded = client.expandHome(state.alloc, trim(state.down_path_input.text())) catch {
+    const expanded = expandHome(state.alloc, trim(state.down_path_input.text())) catch {
         state.setMessage(true, "Out of memory.", .{});
         return;
     };
@@ -1361,9 +2545,13 @@ fn submitDeleteAccount(state: *State) void {
         state.delete_focus = .user;
         return;
     }
-    const otp_buf = client.normalizeOtp(state.alloc, state.del_otp_input.text()) catch {
+    const otp_code = client.parseTotpCode(trim(state.del_otp_input.text())) catch {
         state.setMessage(true, "OTP code must be exactly 6 digits.", .{});
         state.delete_focus = .otp;
+        return;
+    };
+    const otp_buf = std.fmt.allocPrint(state.alloc, "{d:0>6}", .{otp_code}) catch {
+        state.setMessage(true, "Out of memory.", .{});
         return;
     };
     startJob(state, .{ .kind = .delete_account, .otp = otp_buf }) catch |e| {
@@ -1427,8 +2615,8 @@ fn submitShare(state: *State) void {
         return;
     };
     const account = trim(state.share_acct_input.text());
-    if (!client.validUsername(account)) {
-        state.setMessage(true, "Invalid account name (1-{d} chars: letters, digits, '_' or '-').", .{client.MAX_USERNAME_LEN});
+    if (!jvalidate.username(account)) {
+        state.setMessage(true, "Invalid account name (1-{d} chars: letters, digits, '_' or '-').", .{jvalidate.MAX_USERNAME_LEN});
         state.share_focus = .account;
         return;
     }
@@ -3180,23 +4368,23 @@ test "expandHomeWith: ~ expansion" {
     const alloc = std.testing.allocator;
     const home: ?[]const u8 = "/home/test";
 
-    const a = try client.expandHomeWith(alloc, home, "~");
+    const a = try expandHomeWith(alloc, home, "~");
     defer alloc.free(a);
     try std.testing.expectEqualStrings("/home/test", a);
 
-    const b = try client.expandHomeWith(alloc, home, "~/Downloads/x.bin");
+    const b = try expandHomeWith(alloc, home, "~/Downloads/x.bin");
     defer alloc.free(b);
     try std.testing.expectEqualStrings("/home/test/Downloads/x.bin", b);
 
-    const c = try client.expandHomeWith(alloc, home, "/abs/path");
+    const c = try expandHomeWith(alloc, home, "/abs/path");
     defer alloc.free(c);
     try std.testing.expectEqualStrings("/abs/path", c);
 
-    const d = try client.expandHomeWith(alloc, home, "relative/path");
+    const d = try expandHomeWith(alloc, home, "relative/path");
     defer alloc.free(d);
     try std.testing.expectEqualStrings("relative/path", d);
 
-    const e = try client.expandHomeWith(alloc, null, "~/Downloads/x.bin");
+    const e = try expandHomeWith(alloc, null, "~/Downloads/x.bin");
     defer alloc.free(e);
     try std.testing.expectEqualStrings("~/Downloads/x.bin", e);
 }
@@ -3249,8 +4437,8 @@ test "update screen offers a Yes/Update button" {
     state.update_focus = .update;
     state.update_release = .{
         .tag = try alloc.dupe(u8, "v2.0.0"),
-        .asset_name = try alloc.dupe(u8, "jcloud_linux_x86_64_tui"),
-        .asset_url = try alloc.dupe(u8, "https://example.com/jcloud_linux_x86_64_tui"),
+        .asset_name = try alloc.dupe(u8, "jcloud-client-linux-x86_64.tar.gz"),
+        .asset_url = try alloc.dupe(u8, "https://example.com/jcloud-client-linux-x86_64.tar.gz"),
         .html_url = try alloc.dupe(u8, "https://example.com/releases/v2.0.0"),
     };
 
@@ -3265,7 +4453,7 @@ test "update screen offers a Yes/Update button" {
     try std.testing.expect(std.mem.indexOf(u8, snap, "Update available") != null);
     try std.testing.expect(std.mem.indexOf(u8, snap, "Yes — Update") != null);
     try std.testing.expect(std.mem.indexOf(u8, snap, "v2.0.0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, snap, "jcloud_linux_x86_64_tui") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "jcloud-client-linux-x86_64.tar.gz") != null);
     try std.testing.expect(std.mem.indexOf(u8, snap, "Skip") != null);
 }
 

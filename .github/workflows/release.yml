@@ -27,29 +27,28 @@ jobs:
       matrix:
         include:
           - os: macos
-            os_label: macOS
             arch: x86_64
             target: x86_64-macos
             ext: ""
           - os: macos
-            os_label: macOS
             arch: arm64
             target: aarch64-macos
             ext: ""
           - os: linux
-            os_label: linux
             arch: x86_64
             target: x86_64-linux-musl
             ext: ""
           - os: linux
-            os_label: linux
             arch: arm64
             target: aarch64-linux-musl
             ext: ""
           - os: windows
-            os_label: windows
             arch: x86_64
             target: x86_64-windows-gnu
+            ext: ".exe"
+          - os: windows
+            arch: arm64
+            target: aarch64-windows-gnu
             ext: ".exe"
 
     steps:
@@ -70,59 +69,51 @@ jobs:
         run: |
           set -euo pipefail
           tag="${RELEASE_TAG#v}"
-          grep -q "pub const VERSION = \"${tag}\";" client/src/core.zig || {
-            echo "core.zig VERSION does not match release tag ${RELEASE_TAG}" >&2
-            grep "pub const VERSION" client/src/core.zig >&2 || true
+          grep -q "pub const VERSION = \"${tag}\";" client/src/client.zig || {
+            echo "client.zig VERSION does not match release tag ${RELEASE_TAG}" >&2
+            grep "pub const VERSION" client/src/client.zig >&2 || true
             exit 1
           }
 
       - name: Build
         working-directory: client
-        run: zig build -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseSafe
+        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
 
-      - name: Package TUI and terminal clients
+      - name: Package
         shell: bash
         run: |
           set -euo pipefail
           ext="${{ matrix.ext }}"
-          tui_name="jcloud_${{ matrix.os_label }}_${{ matrix.arch }}_tui"
-          terminal_name="jcloud_${{ matrix.os_label }}_${{ matrix.arch }}_terminal"
-          tui_binary="client/zig-out/bin/${tui_name}${ext}"
-          terminal_binary="client/zig-out/bin/${terminal_name}${ext}"
+          name="jcloud-client-${{ matrix.os }}-${{ matrix.arch }}"
+          binary="client/zig-out/bin/client${ext}"
           mkdir -p dist
 
-          cp "$tui_binary" "dist/${tui_name}${ext}"
-          cp "$terminal_binary" "dist/${terminal_name}${ext}"
-          if [ "${{ matrix.os }}" != "windows" ]; then
-            chmod +x "dist/${tui_name}" "dist/${terminal_name}"
+          if [ "${{ matrix.os }}" = "windows" ]; then
+            cp "$binary" "dist/${name}.exe"
+            (cd dist && zip -9 "${name}.zip" "${name}.exe")
+            rm "dist/${name}.exe"
+          else
+            cp "$binary" "dist/${name}"
+            chmod +x "dist/${name}"
+            tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+            rm "dist/${name}"
           fi
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: jcloud-${{ matrix.os_label }}-${{ matrix.arch }}
+          name: jcloud-client-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
           retention-days: 7
 
-  # The Ultralight 1.4 SDK ships glibc runtimes for Linux x86_64 and
-  # arm64, so both GUI builds cross-compile from the Ubuntu runner and
-  # are packaged as AppImages.
+  # The Ultralight HTML GUI can only be built natively: the engine is a
+  # proprietary glibc SDK shipped per platform, so this runs on the
+  # matching runner with the SDK runtime fetched from a private draft
+  # release asset in this repository.
   build-gui:
-    name: Build linux ${{ matrix.arch }} GUI (Ultralight)
+    name: Build linux x86_64 GUI (Ultralight)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            target: x86_64-linux-gnu
-            ul_platform: linux-x64
-            appimage_arch: x86_64
-          - arch: arm64
-            target: aarch64-linux-gnu
-            ul_platform: linux-arm64
-            appimage_arch: aarch64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -141,170 +132,60 @@ jobs:
         run: |
           set -euo pipefail
           tag="${RELEASE_TAG#v}"
-          grep -q "pub const VERSION = \"${tag}\";" client/src/core.zig || {
-            echo "core.zig VERSION does not match release tag ${RELEASE_TAG}" >&2
-            grep "pub const VERSION" client/src/core.zig >&2 || true
+          grep -q "pub const VERSION = \"${tag}\";" client/src/client.zig || {
+            echo "client.zig VERSION does not match release tag ${RELEASE_TAG}" >&2
+            grep "pub const VERSION" client/src/client.zig >&2 || true
             exit 1
           }
 
-      - name: Install AppImage build dependencies
+      - name: Install X11 build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y p7zip-full squashfs-tools
+          sudo apt-get install -y libx11-dev libxcb1-dev
 
-      - name: Fetch Ultralight 1.4 SDK runtime
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/ul-sdk"
-          # Each request gets a fresh signed URL, so retry the API call
-          # itself if a transfer is interrupted.
-          for attempt in 1 2 3 4 5; do
-            if curl -fsSL --max-time 180 \
-              "https://ultralig.ht/api/v1/sdk/download?platform=${{ matrix.ul_platform }}&version=1.4.0&edition=free" \
-              -o "$RUNNER_TEMP/ul-sdk/sdk.7z"; then
-              break
-            fi
-            if [ "$attempt" -eq 5 ]; then
-              echo "failed to download Ultralight SDK" >&2
-              exit 1
-            fi
-            sleep 2
-          done
-          7z x -y -o"$RUNNER_TEMP/ul-sdk/extract" "$RUNNER_TEMP/ul-sdk/sdk.7z" >/dev/null
-          dest="libs/ultralight-sdk/${{ matrix.ul_platform }}"
-          mkdir -p "$dest"
-          rm -rf "$dest/bin" "$dest/resources"
-          cp -a "$RUNNER_TEMP/ul-sdk/extract/bin" "$dest/bin"
-          cp -a "$RUNNER_TEMP/ul-sdk/extract/resources" "$dest/resources"
-
-      - name: Fetch appimagetool and AppImage runtime
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
-            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x "$RUNNER_TEMP/appimagetool"
-          curl -fsSL -o "$RUNNER_TEMP/runtime-${{ matrix.appimage_arch }}" \
-            "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-${{ matrix.appimage_arch }}"
-
-      - name: Build linux ${{ matrix.arch }} GUI
-        working-directory: client
-        run: zig build -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseSafe
-
-      - name: Package jcloud_linux_${{ matrix.arch }}_gui.AppImage
+      - name: Fetch Ultralight SDK runtime
         shell: bash
         env:
-          APPIMAGETOOL: ${{ runner.temp }}/appimagetool
-          APPIMAGE_RUNTIME_FILE: ${{ runner.temp }}/runtime-${{ matrix.appimage_arch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          client/packaging/build-appimage.sh \
-            "${{ matrix.arch }}" \
-            "$PWD/client/zig-out/bin" \
-            "$PWD/dist/jcloud_linux_${{ matrix.arch }}_gui.AppImage"
+          gh release download ultralight-sdk-1.3.0 \
+            --pattern 'ultralight-sdk-1.3.0-linux-x64.tar.gz' \
+            --dir "$RUNNER_TEMP/ul-sdk"
+          tar -xzf "$RUNNER_TEMP/ul-sdk/ultralight-sdk-1.3.0-linux-x64.tar.gz" \
+            -C libs/ultralight-sdk
+
+      - name: Build
+        working-directory: client
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="jcloud-client-linux-x86_64-gui"
+          stage="dist/${name}"
+          mkdir -p "$stage"
+
+          cp client/zig-out/bin/client "$stage/jcloud-client"
+          cp client/zig-out/bin/*.so "$stage/"
+          cp -r client/zig-out/bin/resources "$stage/"
+          chmod +x "$stage/jcloud-client"
+
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          rm -rf "$stage"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: jcloud-linux-${{ matrix.arch }}-gui
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 7
-
-  # The Ultralight 1.4 SDK also ships macOS x86_64 and arm64 dylibs, so
-  # both macOS GUI builds cross-compile from the Ubuntu runner and are
-  # packaged as .app bundles inside a zip.
-  build-gui-macos:
-    name: Build macOS ${{ matrix.arch }} GUI (Ultralight)
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            target: x86_64-macos.11.3
-            ul_platform: macos-x64
-          - arch: arm64
-            target: aarch64-macos.11.3
-            ul_platform: macos-arm64
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Set up Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-
-      - name: Verify client version matches release tag
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
-        run: |
-          set -euo pipefail
-          tag="${RELEASE_TAG#v}"
-          grep -q "pub const VERSION = \"${tag}\";" client/src/core.zig || {
-            echo "core.zig VERSION does not match release tag ${RELEASE_TAG}" >&2
-            grep "pub const VERSION" client/src/core.zig >&2 || true
-            exit 1
-          }
-
-      - name: Install packaging dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y p7zip-full zip
-
-      - name: Fetch Ultralight 1.4 SDK runtime
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/ul-sdk"
-          # Each request gets a fresh signed URL, so retry the API call
-          # itself if a transfer is interrupted.
-          for attempt in 1 2 3 4 5; do
-            if curl -fsSL --max-time 180 \
-              "https://ultralig.ht/api/v1/sdk/download?platform=${{ matrix.ul_platform }}&version=1.4.0&edition=free" \
-              -o "$RUNNER_TEMP/ul-sdk/sdk.7z"; then
-              break
-            fi
-            if [ "$attempt" -eq 5 ]; then
-              echo "failed to download Ultralight SDK" >&2
-              exit 1
-            fi
-            sleep 2
-          done
-          7z x -y -o"$RUNNER_TEMP/ul-sdk/extract" "$RUNNER_TEMP/ul-sdk/sdk.7z" >/dev/null
-          dest="libs/ultralight-sdk/${{ matrix.ul_platform }}"
-          mkdir -p "$dest"
-          rm -rf "$dest/bin" "$dest/resources"
-          cp -a "$RUNNER_TEMP/ul-sdk/extract/bin" "$dest/bin"
-          cp -a "$RUNNER_TEMP/ul-sdk/extract/resources" "$dest/resources"
-
-      - name: Build macOS ${{ matrix.arch }} GUI
-        working-directory: client
-        run: zig build -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseSafe
-
-      - name: Package jcloud_macOS_${{ matrix.arch }}_gui.zip
-        shell: bash
-        run: |
-          set -euo pipefail
-          client/packaging/build-macos-app.sh \
-            "${{ matrix.arch }}" \
-            "$PWD/client/zig-out/bin" \
-            "$PWD/dist/jcloud_macOS_${{ matrix.arch }}_gui.zip"
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: jcloud-macOS-${{ matrix.arch }}-gui
+          name: jcloud-client-linux-x86_64-gui
           path: dist/*
           if-no-files-found: error
           retention-days: 7
 
   release:
     name: Create GitHub release
-    needs: [build, build-gui, build-gui-macos]
+    needs: [build, build-gui]
     runs-on: ubuntu-latest
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
