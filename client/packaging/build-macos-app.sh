@@ -43,6 +43,7 @@ mkdir -p "$macos_dir" "$resources_dir"
 
 cp "$binary" "$macos_dir/$name"
 cp "$bin_dir"/*.dylib "$macos_dir/"
+cp -R "$bin_dir/resources" "$macos_dir/resources"
 cp -R "$bin_dir/resources" "$resources_dir/resources"
 
 # macOS app icon (icns). Generated from the PNG so no macOS-only tools
