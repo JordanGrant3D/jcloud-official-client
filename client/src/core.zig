@@ -26,7 +26,7 @@ const jtotp = @import("jtotp");
 // Configuration
 // ============================================================
 
-pub const VERSION = "1.0.5";
+pub const VERSION = "1.0.6";
 pub const APP_NAME = "jcloud-client";
 
 /// Canonical build/asset name for this platform and front end:
