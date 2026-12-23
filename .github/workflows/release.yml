@@ -78,7 +78,7 @@ jobs:
 
       - name: Build
         working-directory: client
-        run: zig build -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseSafe
+        run: zig build -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseSafe -Dgui=false
 
       - name: Package TUI and terminal clients
         shell: bash
