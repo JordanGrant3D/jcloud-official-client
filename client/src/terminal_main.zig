@@ -446,6 +446,7 @@ const App = struct {
             const line = try self.ask("> ") orelse return;
             defer self.alloc.free(line);
             if (line.len == 0) continue;
+            core.logEvent(self.io, "event: command name={s}", .{line});
             if (std.mem.eql(u8, line, "quit") or std.mem.eql(u8, line, "q") or std.mem.eql(u8, line, "exit")) {
                 self.quit = true;
             } else if (std.mem.eql(u8, line, "login") or std.mem.eql(u8, line, "l")) {
@@ -484,6 +485,7 @@ const App = struct {
             const line = try self.ask("> ") orelse return;
             defer self.alloc.free(line);
             if (line.len == 0) continue;
+            core.logEvent(self.io, "event: command name={s}", .{line});
             if (std.mem.eql(u8, line, "files") or std.mem.eql(u8, line, "ls") or std.mem.eql(u8, line, "refresh") or std.mem.eql(u8, line, "r")) {
                 _ = self.refreshFiles(true);
             } else if (std.mem.eql(u8, line, "upload") or std.mem.eql(u8, line, "u")) {
@@ -499,12 +501,15 @@ const App = struct {
             } else if (std.mem.eql(u8, line, "delete-account") or std.mem.eql(u8, line, "D")) {
                 try self.deleteAccountFlow();
             } else if (std.mem.eql(u8, line, "logout") or std.mem.eql(u8, line, "l")) {
+                core.logEvent(self.io, "event: logout user={s}", .{core.currentUsername()});
                 core.dropConnection();
                 self.clearFiles();
                 self.say("Logged out.\n", .{});
             } else if (std.mem.eql(u8, line, "update")) {
+                core.logEvent(self.io, "event: command name=update", .{});
                 try self.updateFlow();
             } else if (std.mem.eql(u8, line, "quit") or std.mem.eql(u8, line, "q") or std.mem.eql(u8, line, "exit")) {
+                core.logEvent(self.io, "event: command name=quit", .{});
                 self.quit = true;
             } else {
                 self.say("Unknown command. Try: files, upload, download, delete, share, shares, delete-account, logout, update, quit.\n", .{});
@@ -569,6 +574,7 @@ fn run(init: std.process.Init) !void {
         core.g_host,
         core.g_port,
     });
+    core.logEvent(io, "event: startup mode=terminal version={s} host={s} port={d}", .{ core.VERSION, core.g_host, core.g_port });
     while (!app.quit) {
         if (core.session_logged_in and core.session_mfa) {
             try app.loggedInLoop();
@@ -576,6 +582,7 @@ fn run(init: std.process.Init) !void {
             try app.loggedOutLoop();
         }
     }
+    core.logEvent(io, "event: exit mode=terminal", .{});
 }
 
 test "formatBytes" {

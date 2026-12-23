@@ -43,5 +43,6 @@ fn run(init: std.process.Init) !void {
             return error.InvalidArgs;
         }
     }
+    core.logEvent(io, "event: startup mode=tui version={s}", .{core.VERSION});
     try tui_client.run(init, opts.headless);
 }

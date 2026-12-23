@@ -26,7 +26,7 @@ const jtotp = @import("jtotp");
 // Configuration
 // ============================================================
 
-pub const VERSION = "1.0.5";
+pub const VERSION = "1.0.6";
 pub const APP_NAME = "jcloud-client";
 
 /// Canonical build/asset name for this platform and front end:
@@ -603,6 +603,109 @@ pub fn masterKey() ![MasterKey]u8 {
 // are plaintext on the server, so no file key is wrapped.
 // ============================================================
 
+// ============================================================
+// Logging
+// ============================================================
+
+var log_mutex: std.Io.Mutex = .init;
+
+fn logConfigDirBuf(buf: []u8) ?[]const u8 {
+    if (g_env) |env| {
+        if (env.get("JCLOUD_CONFIG_DIR")) |d| {
+            if (d.len > 0 and d.len <= buf.len) {
+                @memcpy(buf[0..d.len], d);
+                return buf[0..d.len];
+            }
+        }
+    }
+    if (builtin.os.tag == .windows) {
+        if (g_env) |env| {
+            if (env.get("APPDATA")) |a| {
+                const suffix = "\\jcloud";
+                if (a.len + suffix.len <= buf.len) {
+                    @memcpy(buf[0..a.len], a);
+                    @memcpy(buf[a.len..][0..suffix.len], suffix);
+                    return buf[0 .. a.len + suffix.len];
+                }
+            }
+        }
+    }
+    if (g_env) |env| {
+        if (env.get("XDG_CONFIG_HOME")) |x| {
+            if (x.len > 0) {
+                const suffix = "/jcloud";
+                if (x.len + suffix.len <= buf.len) {
+                    @memcpy(buf[0..x.len], x);
+                    @memcpy(buf[x.len..][0..suffix.len], suffix);
+                    return buf[0 .. x.len + suffix.len];
+                }
+            }
+        }
+    }
+    if (g_env) |env| {
+        if (env.get("HOME")) |home| {
+            if (home.len > 0) {
+                const suffix = "/.jcloud";
+                if (home.len + suffix.len <= buf.len) {
+                    @memcpy(buf[0..home.len], home);
+                    @memcpy(buf[home.len..][0..suffix.len], suffix);
+                    return buf[0 .. home.len + suffix.len];
+                }
+            }
+        }
+    }
+    const fallback = ".jcloud";
+    if (fallback.len <= buf.len) {
+        @memcpy(buf[0..fallback.len], fallback);
+        return buf[0..fallback.len];
+    }
+    return null;
+}
+
+fn logFilePath(buf: []u8) ?[]const u8 {
+    const dir = logConfigDirBuf(buf) orelse return null;
+    const name = if (builtin.os.tag == .windows) "\\jcloud-client.log" else "/jcloud-client.log";
+    if (dir.len + name.len > buf.len) return null;
+    @memcpy(buf[dir.len..][0..name.len], name);
+    return buf[0 .. dir.len + name.len];
+}
+
+/// Append one line to the client logfile (best-effort; never fails caller).
+pub fn logEvent(io: Io, comptime fmt: []const u8, args: anytype) void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = logFilePath(&path_buf) orelse return;
+    if (std.fs.path.dirname(path)) |dir| {
+        std.Io.Dir.createDirAbsolute(io, dir, .default_dir) catch |e| switch (e) {
+            error.PathAlreadyExists => {},
+            else => {},
+        };
+    }
+
+    var msg_buf: [4096]u8 = undefined;
+    const ts = std.Io.Clock.real.now(io).toSeconds();
+    const line = std.fmt.bufPrint(&msg_buf, "[{d}] " ++ fmt ++ "\n", .{ts} ++ args) catch return;
+
+    log_mutex.lockUncancelable(io);
+    defer log_mutex.unlock(io);
+
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_write }) catch blk: {
+        break :blk std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false }) catch return;
+    };
+    defer file.close(io);
+    const end = file.length(io) catch return;
+    file.writePositionalAll(io, line, end) catch return;
+}
+
+/// Log a server response that represents an error/rejection.
+pub fn logServerError(io: Io, context: []const u8, resp: jp.Packet) void {
+    logEvent(io, "server error: {s}: kind={s} payload_len={d}", .{ context, @tagName(resp.kind), resp.rawData.len });
+}
+
+/// Log a server error with an extra message.
+pub fn logServerErrorMsg(io: Io, context: []const u8, msg: []const u8) void {
+    logEvent(io, "server error: {s}: {s}", .{ context, msg });
+}
+
 /// Current unix time in seconds (grant expiry arithmetic).
 pub fn nowSeconds(io: std.Io) i64 {
     return std.Io.Clock.real.now(io).toSeconds();
@@ -646,6 +749,12 @@ pub fn shareRequest(conn: *ClientConn, allocator: std.mem.Allocator, io: std.Io,
         try sendPacket(conn, allocator, kind, payload);
         resp = try recvPacket(conn, allocator, io, READ_TIMEOUT_MS);
     }
+    switch (resp.kind) {
+        .failure, .fatal_error, .account_locked, .otp_timeout => {
+            logEvent(io, "server error: request={s} response={s} payload_len={d}", .{ @tagName(kind), @tagName(resp.kind), resp.rawData.len });
+        },
+        else => {},
+    }
     return resp;
 }
 
@@ -657,7 +766,10 @@ pub fn publishShareKey(conn: *ClientConn, allocator: std.mem.Allocator, io: std.
     const pubkey = try ownSharePublicKey();
     const resp = try shareRequest(conn, allocator, io, .share_key, &pubkey);
     defer allocator.free(resp.rawData);
-    if (resp.kind == .failure) return error.ServerRejected;
+    if (resp.kind == .failure) {
+        logServerError(io, "share_key", resp);
+        return error.ServerRejected;
+    }
     if (resp.kind != .success) return error.Protocol;
 }
 
@@ -1577,6 +1689,12 @@ fn sendRequestAwaitSlot(conn: *ClientConn, allocator: std.mem.Allocator, io: std
         try sendPacket(conn, allocator, kind, payload);
         resp = try recvPacket(conn, allocator, io, READ_TIMEOUT_MS);
     }
+    switch (resp.kind) {
+        .failure, .fatal_error, .account_locked, .otp_timeout => {
+            logEvent(io, "server error: request={s} response={s} payload_len={d}", .{ @tagName(kind), @tagName(resp.kind), resp.rawData.len });
+        },
+        else => {},
+    }
     return resp;
 }
 
@@ -1603,7 +1721,10 @@ pub fn downloadServerBlobTo(
 
     const first = try sendRequestAwaitSlot(conn, allocator, io, .req_data, req);
     defer allocator.free(first.rawData);
-    if (first.kind == .failure) return error.ServerRejected;
+    if (first.kind == .failure) {
+        logServerError(io, "req_data", first);
+        return error.ServerRejected;
+    }
     if (first.kind != .data_plain and first.kind != .data_size and
         first.kind != .data and first.kind != .success)
     {
@@ -2069,29 +2190,35 @@ pub fn drainPushes(io: std.Io, allocator: std.mem.Allocator) PushDrain {
     while (conn.queue.hasData(io)) {
         const pkt = readOnePacket(conn, allocator, io, 0) catch |e| {
             if (e == error.ReadTimeout) return .none;
+            logEvent(io, "server error: push_read_failed err={s}", .{@errorName(e)});
             dropConnection();
             return .fatal;
         };
         if (pkt.kind == jp.Kind.settings_updated) {
             handleSettingsUpdated(&pkt);
             allocator.free(pkt.rawData);
+            logEvent(io, "event: push settings_updated", .{});
             return .settings;
         }
         const was_fatal = pkt.kind == jp.Kind.fatal_error;
         const was_locked = pkt.kind == jp.Kind.account_locked;
+        const kind_name = @tagName(pkt.kind);
         // Unexpected unsolicited traffic while idle: drop it rather
         // than mistake it for a later response (nonce already moved).
         allocator.free(pkt.rawData);
         if (was_locked) {
+            logEvent(io, "server error: push kind={s} (account locked)", .{kind_name});
             session_logged_in = false;
             session_mfa = false;
             dropConnection();
             return .locked;
         }
         if (was_fatal) {
+            logEvent(io, "server error: push kind={s}", .{kind_name});
             dropConnection();
             return .fatal;
         }
+        logEvent(io, "event: unexpected_push kind={s}", .{kind_name});
         return .none;
     }
     return .none;
@@ -2100,20 +2227,24 @@ pub fn drainPushes(io: std.Io, allocator: std.mem.Allocator) PushDrain {
 pub fn ensureConnectedSilent(io: std.Io, allocator: std.mem.Allocator) !*ClientConn {
     if (g_conn) |c| return c;
 
+    logEvent(io, "event: connect_start host={s} port={d}", .{ g_host, g_port });
     const pubkey = try ensureServerPubkey(io, allocator);
 
     // Resolve hostnames ourselves (`jnet.connectTo` takes a resolved
     // address; its text parser only accepts literals/localhost).
     const addr = std.Io.net.IpAddress.resolve(io, g_host, g_port) catch {
+        logEvent(io, "event: connect_failed host={s} port={d} err=resolve", .{ g_host, g_port });
         return error.ConnectionLost;
     };
 
     var conn = jn.connectTo(io, allocator, addr, pubkey) catch {
+        logEvent(io, "event: connect_failed host={s} port={d} err=connect", .{ g_host, g_port });
         return error.ConnectionLost;
     };
 
     const cc = std.heap.page_allocator.create(ClientConn) catch {
         conn.deinit();
+        logEvent(io, "event: connect_failed host={s} port={d} err=alloc", .{ g_host, g_port });
         return error.ConnectionLost;
     };
     cc.* = .{ .io = io, .conn = conn };
@@ -2127,6 +2258,7 @@ pub fn ensureConnectedSilent(io: std.Io, allocator: std.mem.Allocator) !*ClientC
     g_conn = cc;
     session_dropped = false;
     server_features = 0;
+    logEvent(io, "event: connect_ok host={s} port={d}", .{ g_host, g_port });
     return cc;
 }
 
@@ -2360,6 +2492,12 @@ fn requestResponse(ctx: *JobContext, conn: *ClientConn, kind: jp.Kind, payload: 
         try sendPacket(conn, ctx.alloc, kind, payload);
         resp = try recvPacket(conn, ctx.alloc, ctx.io, READ_TIMEOUT_MS);
     }
+    switch (resp.kind) {
+        .failure, .fatal_error, .account_locked, .otp_timeout => {
+            logEvent(ctx.io, "server error: request={s} response={s} payload_len={d}", .{ @tagName(kind), @tagName(resp.kind), resp.rawData.len });
+        },
+        else => {},
+    }
     return resp;
 }
 
@@ -2368,17 +2506,17 @@ fn requestResponse(ctx: *JobContext, conn: *ClientConn, kind: jp.Kind, payload: 
 fn doLogin(ctx: *JobContext, p: JobParams) JobResult {
     const alloc = ctx.alloc;
     const io = ctx.io;
+    logEvent(io, "event: login_start user={s}", .{p.username});
     const conn = ensureConnectedSilent(io, alloc) catch |e| {
+        logEvent(io, "event: login_connect_failed user={s} err={s}", .{ p.username, @errorName(e) });
         return errResult(alloc, .login, "Could not connect to the server", e);
     };
     const payload = std.fmt.allocPrint(alloc, "{s}\n{s}", .{ p.username, p.otp }) catch |e| {
         return errResult(alloc, .login, "Login failed", e);
     };
     defer alloc.free(payload);
-    sendPacket(conn, alloc, .login, payload) catch |e| {
-        return errResult(alloc, .login, "Login failed", e);
-    };
-    const resp = recvPacket(conn, alloc, io, READ_TIMEOUT_MS) catch |e| {
+    const resp = requestResponse(ctx, conn, .login, payload) catch |e| {
+        logEvent(io, "event: login_request_failed user={s} err={s}", .{ p.username, @errorName(e) });
         return errResult(alloc, .login, "Login failed", e);
     };
     defer alloc.free(resp.rawData);
@@ -2389,6 +2527,7 @@ fn doLogin(ctx: *JobContext, p: JobParams) JobResult {
             session_mfa = true;
             user_tier = tier;
             rememberSessionUser(p.username);
+            logEvent(io, "event: login_ok user={s} tier={d}", .{ p.username, tier });
             // Publish the share public key derived from the master
             // key so other accounts can share files TO this one
             // (best-effort: login success does not depend on it, and
@@ -2402,6 +2541,7 @@ fn doLogin(ctx: *JobContext, p: JobParams) JobResult {
             };
         },
         .failure => {
+            logServerError(io, "login", resp);
             return .{
                 .kind = .login,
                 .ok = false,
@@ -2409,6 +2549,7 @@ fn doLogin(ctx: *JobContext, p: JobParams) JobResult {
             };
         },
         .account_locked => {
+            logServerError(io, "login(account_locked)", resp);
             return .{
                 .kind = .login,
                 .ok = false,
@@ -2421,13 +2562,17 @@ fn doLogin(ctx: *JobContext, p: JobParams) JobResult {
                 const rem_ms = std.mem.readInt(u64, resp.rawData[0..8], .little);
                 mins = (rem_ms + 59_999) / 60_000;
             }
+            logServerError(io, "login(otp_timeout)", resp);
             return .{
                 .kind = .login,
                 .ok = false,
                 .message = std.fmt.allocPrint(alloc, "Login refused: too many failed OTP attempts. Try again in ~{d} min.", .{mins}) catch "",
             };
         },
-        else => return errResult(alloc, .login, "Login failed", error.Protocol),
+        else => {
+            logServerError(io, "login(unexpected)", resp);
+            return errResult(alloc, .login, "Login failed", error.Protocol);
+        },
     }
 }
 
@@ -2464,24 +2609,24 @@ fn doCreate1(ctx: *JobContext, p: JobParams) JobResult {
     // Ask the server to issue the OTP secret. Still no account:
     // the server remembers it on this connection; create_account
     // is only sent after the code is filled in.
-    sendPacket(conn, alloc, .signup_secret, p.username) catch |e| {
-        return errResult(alloc, .create1, "Create account failed", e);
-    };
-
     var secret_b58: []const u8 = "";
     {
-        var resp = recvPacket(conn, alloc, io, READ_TIMEOUT_MS) catch |e| {
+        const resp = requestResponse(ctx, conn, .signup_secret, p.username) catch |e| {
             return errResult(alloc, .create1, "Create account failed", e);
         };
         defer alloc.free(resp.rawData);
         if (resp.kind == .failure) {
+            logServerError(io, "signup_secret", resp);
             return .{
                 .kind = .create1,
                 .ok = false,
                 .message = alloc.dupe(u8, "Create account failed: that username may have just been taken, or the server rejected it.") catch "",
             };
         }
-        if (resp.kind != .totp_secret) return errResult(alloc, .create1, "Create account failed", error.Protocol);
+        if (resp.kind != .totp_secret) {
+            logServerError(io, "signup_secret(unexpected)", resp);
+            return errResult(alloc, .create1, "Create account failed", error.Protocol);
+        }
         // Base58 secret (a trailing `\nid` is tolerated for shape
         // compatibility, but the deferred secret has no account yet).
         var shown = resp.rawData;
@@ -2524,12 +2669,7 @@ fn doCreate2(ctx: *JobContext, p: JobParams) JobResult {
         return res;
     };
     defer alloc.free(payload);
-    sendPacket(conn, alloc, .create_account, payload) catch |e| {
-        res.err = e;
-        res.message = std.fmt.allocPrint(alloc, "Verification failed: {s}", .{friendlyErrorName(e)}) catch "";
-        return res;
-    };
-    const resp = recvPacket(conn, alloc, io, READ_TIMEOUT_MS) catch |e| {
+    const resp = requestResponse(ctx, conn, .create_account, payload) catch |e| {
         res.err = e;
         res.message = std.fmt.allocPrint(alloc, "Verification failed: {s}", .{friendlyErrorName(e)}) catch "";
         return res;
@@ -2570,8 +2710,9 @@ fn doCreate2(ctx: *JobContext, p: JobParams) JobResult {
             return res;
         },
         else => {
+            logServerError(io, "create_account(unexpected)", resp);
             res.err = error.Protocol;
-            res.message = alloc.dupe(u8, "Verification failed: unexpected server response.") catch "";
+            res.message = std.fmt.allocPrint(alloc, "Verification failed: unexpected server response ({s}).", .{@tagName(resp.kind)}) catch "";
             return res;
         },
     }
@@ -2601,7 +2742,10 @@ fn doRefresh(ctx: *JobContext, p: JobParams) JobResult {
             return errResult(alloc, .refresh, "Refresh failed", e);
         };
         defer alloc.free(resp.rawData);
-        if (resp.kind != .success) return errResult(alloc, .refresh, "Refresh failed", error.Protocol);
+        if (resp.kind != .success) {
+            logServerError(io, "tier_info", resp);
+            return errResult(alloc, .refresh, "Refresh failed", error.Protocol);
+        }
         if (resp.rawData.len < 20) return errResult(alloc, .refresh, "Refresh failed", error.Protocol);
         res.tier = std.mem.readInt(u32, resp.rawData[0..4], .little);
         res.usage = std.mem.readInt(u64, resp.rawData[4..12], .little);
@@ -2624,7 +2768,14 @@ fn doRefresh(ctx: *JobContext, p: JobParams) JobResult {
             return errResult(alloc, .refresh, "Refresh failed", e);
         };
         defer alloc.free(resp.rawData);
-        if (resp.kind != .list_response) return errResult(alloc, .refresh, "Refresh failed", error.Protocol);
+        if (resp.kind == .failure) {
+            logServerError(io, "list", resp);
+            return errResult(alloc, .refresh, "Refresh failed", error.ServerRejected);
+        }
+        if (resp.kind != .list_response) {
+            logServerError(io, "list(unexpected)", resp);
+            return errResult(alloc, .refresh, "Refresh failed", error.Protocol);
+        }
         var it = std.mem.splitScalar(u8, resp.rawData, '\n');
         while (it.next()) |line| {
             if (line.len == 0) continue;
@@ -3177,6 +3328,7 @@ fn doDeleteAccount(ctx: *JobContext, p: JobParams) JobResult {
 fn doShare(ctx: *JobContext, p: JobParams) JobResult {
     const alloc = ctx.alloc;
     const io = ctx.io;
+    logEvent(io, "event: share_start account={s} file={s}", .{ p.share_account, p.plain_name });
     const conn = ensureConnectedSilent(io, alloc) catch |e| {
         return errResult(alloc, .share, "Share failed", e);
     };

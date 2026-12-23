@@ -35,5 +35,6 @@ fn run(init: std.process.Init) !void {
         return;
     }
     try core.applyCliOptions(io, allocator, opts);
+    core.logEvent(io, "event: startup mode=gui version={s}", .{core.VERSION});
     try tui_client.run(init, opts.headless);
 }
