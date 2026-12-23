@@ -1499,6 +1499,7 @@ fn revokeSelectedShare(state: *State) void {
 fn doLogout(state: *State) void {
     const cur = state.alloc.dupe(u8, client.currentUsername()) catch null;
     defer if (cur) |c| state.alloc.free(c);
+    client.logEvent(state.io, "event: logout user={s}", .{client.currentUsername()});
     client.dropConnection();
     state.clearFiles();
     state.clearShareContext();
@@ -1535,7 +1536,7 @@ fn onEvent(state: *State, event: tui.Event, app: *tui.App) !bool {
         state.tick_count += 1;
         pollUpdate(state, app);
         checkJobDone(state);
-        if (!state.busy and state.mode == .files and client.isConnected()) {
+        if (!state.busy and client.isConnected()) {
             const now_ms: i64 = @intCast(app.elapsedMs());
             if (now_ms - state.last_drain_ms >= 1000) {
                 state.last_drain_ms = now_ms;
