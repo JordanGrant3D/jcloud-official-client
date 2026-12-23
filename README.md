@@ -1,18 +1,25 @@
 # jcloud client
 
-The **jcloud** client: a website-style desktop GUI for an end-to-end
-encrypted file service, with a full-screen terminal UI as a fallback.
+The **jcloud** client: an end-to-end encrypted file service with three
+front ends sharing one logic core: a website-style desktop GUI, a
+full-screen terminal UI (TUI), and a line-oriented terminal-only client.
 It speaks a custom binary protocol (v2) over the **`jnet`** transport
 (Ed25519-pinned handshake, forward-secret X25519 session keys,
 ChaCha20-Poly1305 records) with **OTP-only** authentication (no
 passwords). The service can't read your files, file names, or master
 key — except files you explicitly share, which are stored as a plaintext
-copy until the last share is revoked. The client runs on **Linux**,
-**macOS**, and **Windows** and is written in **Zig**.
+copy until the last share is revoked. The TUI and terminal clients run
+on **Linux**, **macOS**, and **Windows**; the GUI runs on **Linux** and
+**macOS** (x86_64 and arm64) and is written in **Zig**.
 
-The GUI is an HTML/CSS/JS front end rendered by **Ultralight**
-(WebKit), driven from Zig through a JSON component bridge. The same
-screens are also rendered in the terminal by the `tui` backend.
+All application logic — login/signup, file operations, sharing,
+account management, self-updates and protocol/crypto helpers — lives in
+`client/src/core.zig`. The front ends import that module and only
+handle presentation and input. The GUI is an HTML/CSS/JS front end
+rendered by **Ultralight** (WebKit), driven from Zig through a JSON
+component bridge. The same screens are also rendered in the terminal
+by the `tui` backend, while the `_terminal` build provides a portable
+standard-input/output interface.
 
 This repository contains only the client (`client/`) and the
 standalone Zig libraries it uses (`libs/`).
@@ -24,29 +31,59 @@ and crypto are pure Zig standard library — no OpenSSL or other system
 libraries.
 
 ```
-cd client && zig build -Doptimize=ReleaseSafe     # -> client/zig-out/bin/client (GUI)
-cd client && zig build                            # debug build (client + client-tui)
-cd client && zig build test                       # unit tests (core + TUI)
-cd client && zig build release                    # cross-build all release binaries
+cd client && zig build -Doptimize=ReleaseSafe     # native build (GUI on Linux/macOS x86_64 or arm64)
+cd client && zig build                            # debug build
+cd client && zig build test                       # unit tests (core + TUI + terminal)
+cd client && zig build release                    # cross-build all TUI + terminal binaries
+cd client && APPIMAGETOOL=/path/to/appimagetool zig build appimage  # Linux GUI AppImage
+cd client && zig build -Dtarget=aarch64-linux-gnu -Dcpu=baseline -Doptimize=ReleaseSafe
+cd client && APPIMAGETOOL=/path/to/appimagetool zig build appimage -Dtarget=aarch64-linux-gnu -Dcpu=baseline -Doptimize=ReleaseSafe  # Linux arm64 GUI AppImage
+cd client && zig build -Dtarget=aarch64-macos.11.3 -Dcpu=baseline -Doptimize=ReleaseSafe
+cd client && zig build macos-app -Dtarget=aarch64-macos.11.3 -Dcpu=baseline -Doptimize=ReleaseSafe  # macOS arm64 GUI .app (.zip)
+cd client && zig build macos-app -Dtarget=x86_64-macos.11.3 -Dcpu=baseline -Doptimize=ReleaseSafe   # macOS x86_64 GUI .app (.zip)
 ```
 
-`zig build` produces two binaries on the host: `client` (the
-Ultralight GUI) and `client-tui` (the terminal UI). On a cross target
-(`-Dtarget=...`) only the terminal client is built, since the
-Ultralight SDK is distributed as host binaries.
+Builds are named `jcloud_<os>_<arch>_<frontend>`. `zig build` produces
+`jcloud_linux_x86_64_gui` (the Ultralight GUI, Linux or macOS, x86_64
+or arm64), `jcloud_linux_x86_64_tui` (the full-screen terminal UI) and
+`jcloud_linux_x86_64_terminal` (the line-oriented terminal client) on a
+Linux x86_64 host, with the same names for other targets (`macOS`,
+`windows`, `x86_64`, `arm64`). On Linux x86_64/arm64 (glibc) and macOS
+x86_64/arm64 the GUI is built automatically for the selected target;
+pass `-Dgui=false` to skip it. `zig build appimage` packages the Linux
+GUI as `jcloud_linux_<arch>_gui.AppImage`, while `zig build macos-app`
+packages the macOS GUI as a zip containing
+`jcloud_macOS_<arch>_gui.app`. On other targets (such as Windows or
+Linux musl) only the TUI and terminal clients are built. Ultralight 1.4
+ships Linux and macOS runtimes for both x86_64 and arm64.
 
 The GUI links the prebuilt Ultralight SDK from
 `libs/ultralight-sdk/<platform>/` (headers in `include/`, engine
 libraries and `resources/` per platform). The upstream renderer source
 is vendored as the `libs/Ultralight` git submodule; the engine itself is
 a proprietary binary distributed by [ultralig.ht](https://ultralig.ht),
-so the SDK runtime files are not committed.
+so the SDK runtime files are not committed. Linux GUI AppImages require
+the glibc-based `x86_64`/`arm64` runtime libraries; macOS GUI bundles
+include the Ultralight dylibs in `Contents/MacOS/` and resources in
+`Contents/Resources/resources/`.
 
-`zig build release` produces six binaries in `client/zig-out/bin/`:
-macOS, Linux, and Windows, each for x86_64 and arm64
-(`client-macos-x86_64`, `client-macos-arm64`, `client-linux-x86_64`,
-`client-linux-arm64`, `client-windows-x86_64.exe`,
-`client-windows-arm64.exe`).
+`zig build release` produces twelve binaries in `client/zig-out/bin/`:
+the TUI and terminal clients for macOS, Linux, and Windows, each for
+x86_64 and arm64:
+
+```
+jcloud_linux_x86_64_tui           jcloud_linux_x86_64_terminal
+jcloud_linux_arm64_tui            jcloud_linux_arm64_terminal
+jcloud_macOS_x86_64_tui           jcloud_macOS_x86_64_terminal
+jcloud_macOS_arm64_tui            jcloud_macOS_arm64_terminal
+jcloud_windows_x86_64_tui.exe     jcloud_windows_x86_64_terminal.exe
+jcloud_windows_arm64_tui.exe      jcloud_windows_arm64_terminal.exe
+```
+
+The GUIs are packaged separately as
+`jcloud_linux_x86_64_gui.AppImage`, `jcloud_linux_arm64_gui.AppImage`,
+`jcloud_macOS_x86_64_gui.zip`, and `jcloud_macOS_arm64_gui.zip` (each
+macOS zip contains `jcloud_macOS_<arch>_gui.app`).
 
 The first build fetches the `tui` package (and its `tint`/`zigantic`
 dependencies) from GitHub via `client/build.zig.zon`. **No prebuilt
@@ -54,24 +91,47 @@ binaries are committed; build on the target.**
 
 ### GitHub Releases
 
-Pushing a version tag (for example `v1.0.0`) runs
-`.github/workflows/release.yml`: GitHub Actions cross-builds all six
-targets (macOS, Linux, and Windows on x86_64 and arm64) as terminal
-clients (the Ultralight GUI needs the SDK for each target and is built
-on the host), packages them
-(`.tar.gz` for macOS/Linux, `.zip` for Windows) with `SHA256SUMS.txt`,
-and publishes them to a GitHub Release. The workflow can also be run
-manually with **Actions → Release → Run workflow** and a tag name.
+Pushing a version tag (for example `v1.0.5`) runs
+`.github/workflows/release.yml`: GitHub Actions cross-builds the TUI
+and terminal clients, builds the Ultralight GUIs for Linux and macOS on
+x86_64 and arm64, packages the Linux GUIs as AppImages and the macOS
+GUIs as `.app` zips, generates `SHA256SUMS.txt`, and publishes
+everything to a GitHub Release. Release assets:
+
+```
+jcloud_linux_x86_64_gui.AppImage
+jcloud_linux_x86_64_tui
+jcloud_linux_x86_64_terminal
+jcloud_linux_arm64_gui.AppImage
+jcloud_linux_arm64_tui
+jcloud_linux_arm64_terminal
+jcloud_macOS_x86_64_gui.zip
+jcloud_macOS_x86_64_tui
+jcloud_macOS_x86_64_terminal
+jcloud_macOS_arm64_gui.zip
+jcloud_macOS_arm64_tui
+jcloud_macOS_arm64_terminal
+jcloud_windows_x86_64_tui.exe
+jcloud_windows_x86_64_terminal.exe
+```
+
+(`jcloud_macOS_*_gui.zip` contains the `jcloud_macOS_<arch>_gui.app`
+bundle; Windows executables include `.exe`.) The workflow can also be
+run manually with **Actions → Release → Run workflow** and a tag name.
 
 ### Automatic updates
 
-Every time the client starts (except `--headless`), it checks GitHub
-Releases for a newer version. When one exists, an update screen offers
-**Yes — Update** and **Skip**. Updating downloads the asset for the current
-OS and architecture (`jcloud-client-{linux|macos|windows}-{x86_64|arm64}`),
-replaces the running executable, and closes the client. Start the client
-again to run the new version. If the check fails or the latest release is
-not newer, the client goes straight to the login screen.
+The TUI checks GitHub Releases for a newer version at startup (except
+`--headless`); the terminal client offers the `update` command. When an
+update exists, the TUI offers **Yes — Update** and **Skip**. Updating
+downloads the asset for the current OS and architecture and replaces
+the running executable: the TUI uses
+`jcloud_{linux|macOS|windows}_{x86_64|arm64}_tui` and the terminal
+client uses
+`jcloud_{linux|macOS|windows}_{x86_64|arm64}_terminal` (with `.exe`
+on Windows). Start the client again to run the new version. If the
+check fails or the latest release is not newer, the client continues
+normally.
 
 ### With Nix
 
@@ -79,7 +139,7 @@ The flake provides Zig 0.17.1 and packages the client (no system
 packages needed):
 
 ```
-nix build path:.             # -> result/bin/client
+nix build path:.             # -> result/bin/jcloud_linux_x86_64_gui
 nix run path:. -- --help     # run the client
 nix develop                  # shell with zig + git; then plain `zig build` above
 nix flake check path:.       # builds the client + runs `zig build test`
@@ -113,37 +173,47 @@ via `zig build test`, and an MIT LICENSE). App-specific code lives in
   `otpauth://` URIs.
 - `Ultralight` (submodule) — upstream Ultralight renderer source; the
   GUI links the prebuilt SDK instead.
-- `ultralight-sdk` — vendored Ultralight/AppCore SDK headers plus the
-  per-platform engine libraries and resources (runtime files ignored by
-  git).
+- `ultralight-sdk` — vendored Ultralight 1.4/AppCore SDK headers plus
+  the Linux and macOS x86_64/arm64 engine libraries and resources
+  (runtime files ignored by git).
 
-`client/` contains the client executable: `main.zig` is a thin entry
-point over `client.zig` (pinned connection management, local master-key
-storage, protocol helpers, sharing, CLI parsing), `client_gui.zig` is
-the HTML/Ultralight front end over that silent core, `client_tui.zig`
-is the full-screen terminal UI (plus the built-in QR encoder in
-`qr.zig`), and `web/` holds the GUI's HTML, CSS and JavaScript, which
-are embedded into the binary at build time.
+`client/` contains the client programs. `core.zig` is the single shared
+logic file (pinned connection management, local master-key storage,
+protocol helpers, login/signup, file upload/download/delete, sharing,
+account management, CLI parsing and self-updates). `gui_main.zig`,
+`tui_main.zig`, and `terminal_main.zig` are thin entry points for the
+GUI, TUI and line-oriented terminal clients respectively.
+`client_tui.zig` holds the shared screens (rendered either by the
+`tui` backend or the HTML/Ultralight backend in `client_gui.zig`),
+`qr.zig` is the built-in QR encoder, `file_picker.zig` wraps native
+file dialogs, and `web/` holds the GUI's HTML, CSS and JavaScript,
+which are embedded into the binary at build time.
 
 ## Run
 
 ```
-client                                   # GUI (fetches the published server address)
-client HOST PORT                         # GUI against a specific server (positional)
-client --host HOST --port PORT           # same, named flags
-client-tui                               # terminal UI instead of the GUI
-client --headless                        # render the login screen to stdout and exit (smoke test)
-client --help                            # usage
-client --version                         # version
+jcloud_linux_x86_64_gui                  # GUI, Linux x86_64/arm64 (fetches the published server address)
+jcloud_linux_x86_64_gui HOST PORT        # GUI against a specific server (positional)
+jcloud_linux_x86_64_gui --host HOST --port PORT  # same, named flags
+jcloud_linux_arm64_gui                   # same GUI built for Linux arm64
+jcloud_macOS_arm64_gui.app               # GUI app bundle for macOS (x86_64 and arm64)
+jcloud_linux_x86_64_tui                  # full-screen TUI (all platforms)
+jcloud_linux_x86_64_tui HOST PORT        # TUI against a specific server
+jcloud_linux_x86_64_terminal             # line-oriented terminal client (all platforms)
+jcloud_linux_x86_64_terminal HOST PORT   # terminal client against a specific server
+jcloud_linux_x86_64_tui --headless       # render the login screen to stdout and exit (smoke test)
+jcloud_linux_x86_64_gui --help           # usage
+jcloud_linux_x86_64_gui --version        # version
 ```
 
-At startup the client fetches the server's address from the published
+At startup the clients fetch the server's address from the published
 `server_ip.txt` in the `jcloud-server-data` repo
 (`https://raw.githubusercontent.com/JordanGrant3D/jcloud-server-data/refs/heads/main/server_ip.txt`).
-A host given on the command line (`client HOST`, `--host HOST`)
-overrides the fetched address. The GUI needs a desktop session; the
-terminal UI (`client-tui`) needs an interactive terminal (stdin and
-stdout must both be a TTY).
+A host given on the command line (`HOST`, `--host HOST`) overrides the
+fetched address. The GUI needs a desktop session on Linux or macOS; the
+terminal UI (`jcloud_<os>_<arch>_tui`) needs an interactive terminal
+(stdin and stdout must both be a TTY); the `_terminal` build only uses
+standard input/output and works everywhere.
 
 Unknown arguments are rejected.
 
@@ -217,7 +287,7 @@ The TUI dialog also lists who the file is currently shared with, and
 `x` there revokes the selected share.
 
 **What happens on disk.** The first share converts the owner's existing
-encrypted blob into one plaintext blob **under the same manifest entry**
+encrypted blob into one plaintext blob **under the same server file id**
 (download, decrypt locally, replace in place — no duplicate file). While
 any grant exists the file is plaintext, and the owner's upload updates
 that same plaintext entry so live grants keep working. Revoking the
@@ -232,7 +302,7 @@ holding the master key) and publishes the public half to the server at
 login. To share, the owner seals the file's plaintext name for the
 recipient's public key (ephemeral X25519 + HKDF + ChaCha20-Poly1305);
 the server stores only that opaque blob plus grant metadata (both
-usernames, the server-side file name, write bit, expiry). The recipient
+usernames, the server file id, write bit, expiry). The recipient
 sees the shared file under its real name, download writes the server's
 plaintext bytes as-is, and an upload to the same name replaces them
 when (and only when) the grant allows writing — under the owner's
@@ -290,10 +360,13 @@ service side; the client surfaces the relevant errors in the TUI.
   key derived from the user master key** (HKDF-SHA256 — the master key
   never encrypts data or the file key directly). The **master key is
   never sent**: the client hard-blocks any request containing the raw
-  or base58 master key. Blob names are deterministically encrypted
+  or base58 master key. The client-visible server file name is a
+  fixed-length random 256-bit id (64 lowercase hex chars), globally
+  unique and independent of account; the deterministic encrypted name
   (`name_nonce=SHA256(name)` + ChaCha20-Poly1305 under the master key)
-  so the service can't read file names; the service is not involved in
-  the key derivation.
+  is stored in the server's id -> encrypted-name map, so the service
+  can't read file names; the service is not involved in the key
+  derivation.
 - **Sharing** is the deliberate exception: a shared file is converted to
   one plaintext server-side blob (same manifest entry) so the service
   can serve it to the grantee; unshared files stay encrypted. Each
