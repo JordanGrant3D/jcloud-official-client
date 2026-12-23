@@ -646,8 +646,12 @@ const Gui = struct {
         const app_name = ul.string("jcloud");
         defer c.ulDestroyString(app_name);
         c.ulSettingsSetAppName(settings, app_name);
-        // "." resolves to the executable's directory, where resources/ is installed.
-        const path_string = ul.string(".");
+        // Use the executable directory as the file-system base so
+        // Ultralight can find `resources/` next to the binary on Linux
+        // and inside `Contents/MacOS/` in a macOS .app bundle.
+        var exe_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const exe_dir = std.fs.selfExeDirPath(&exe_dir_buf) catch ".";
+        const path_string = ul.string(exe_dir);
         defer c.ulDestroyString(path_string);
         c.ulSettingsSetFileSystemPath(settings, path_string);
 
