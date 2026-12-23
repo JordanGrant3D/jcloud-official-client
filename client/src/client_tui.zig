@@ -441,7 +441,7 @@ fn updateInstallWorker(state: *State, release: update_mod.Release) void {
         .ctx = state,
         .callback = updateProgressCallback,
     };
-    update_mod.installUpdate(state.io, state.alloc, release, progress) catch |e| {
+    update_mod.installUpdateFor(state.io, state.alloc, release, progress, .tui) catch |e| {
         const msg = std.fmt.allocPrint(state.alloc, "{s}", .{updateErrorText(e)}) catch null;
         out = .{ .kind = .install_failed, .err_msg = msg };
     };
@@ -511,7 +511,7 @@ fn startUpdateInstall(state: *State) void {
     if (state.update_phase == .checking or state.update_phase == .downloading or state.update_phase == .ready) return;
     if (state.update_worker != null) return;
     const release = state.update_release orelse return;
-    if (update_mod.currentPlatform() == null) {
+    if (update_mod.currentPlatformFor(.tui) == null) {
         state.update_phase = .failed;
         setUpdateError(state, "Automatic updates are not supported on this platform.");
         return;
@@ -2130,7 +2130,7 @@ fn renderUpdate(state: *State, ui: *tui.Ui) !void {
             },
             else => {
                 if (state.update_release) |rel| {
-                    const platform_name: []const u8 = if (update_mod.currentPlatform()) |p| p.asset_name else "unknown";
+                    const platform_name: []const u8 = if (update_mod.currentPlatformFor(.tui)) |p| p.asset_name else "unknown";
                     break :blk std.fmt.allocPrint(scratch, "A new version of the jcloud client is available!\n\n" ++
                         "Current version: v{s}\n" ++
                         "Latest version: {s}\n\n" ++
